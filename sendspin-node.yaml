@@ -28,14 +28,16 @@ substitutions:
   i2s_bclk_pin: GPIO27
   i2s_lrclk_pin: GPIO26
   i2s_dout_pin: GPIO25
-  # HA Proto PWM D (MOSFET to HVCC, jumper J8)
-  red_led_pin: GPIO33
+  # The LED that lights while playing: HA Proto PWM D (MOSFET to HVCC,
+  # jumper J8), or any free GPIO driving an LED through a resistor.
+  status_led_pin: GPIO33
+  status_led_name: Red LED
   # HA Proto SW1 (the devkit's BOOT line)
   button_pin: GPIO0
-  # Carrier pins left free: I2C SDA 21 / SCL 22; SPI CLK 18, MOSI 23,
-  # MISO 19, CS 5; WS2812 out and PWM C on GPIO5 (J11, J7), used by
-  # sendspin-node-led-strip.yaml. PWM A and B sit on GPIO16/17, the WROVER's
-  # PSRAM lines, so they can't be used here.
+  # Carrier pins left free: I2C SDA 21 / SCL 22, used by packages/clock.yaml;
+  # SPI CLK 18, MOSI 23, MISO 19, CS 5; WS2812 out and PWM C on GPIO5 (J11,
+  # J7), used by packages/led-strip.yaml. PWM A and B sit on GPIO16/17, the
+  # WROVER's PSRAM lines, so they can't be used here.
 
 esphome:
   name: ${name}
@@ -47,12 +49,12 @@ esphome:
   on_boot:
     priority: -100
     then:
-      # Lamp test on PWM D
+      # Lamp test
       - light.turn_on:
-          id: red_led
+          id: status_led
           brightness: 100%
       - delay: 300ms
-      - light.turn_off: red_led
+      - light.turn_off: status_led
 
 esp32:
   board: esp32dev
@@ -157,20 +159,20 @@ media_player:
             switch.is_on: led_shows_playback
           then:
             - light.turn_on:
-                id: red_led
+                id: status_led
                 brightness: 50%
     on_pause:
       - if:
           condition:
             switch.is_on: led_shows_playback
           then:
-            - light.turn_off: red_led
+            - light.turn_off: status_led
     on_idle:
       - if:
           condition:
             switch.is_on: led_shows_playback
           then:
-            - light.turn_off: red_led
+            - light.turn_off: status_led
 
 text_sensor:
   - platform: sendspin
@@ -180,12 +182,12 @@ text_sensor:
     type: artist
     name: Track Artist
 
-# --- Red LED on PWM D -------------------------------------------------------
+# --- Status LED (PWM D) -----------------------------------------------------
 
 output:
   - platform: ledc
-    id: red_led_output
-    pin: ${red_led_pin}
+    id: status_led_output
+    pin: ${status_led_pin}
     # Above hearing. At ESPHome's default 1 kHz the LED's switched current
     # was heard as a whine in the amplified speakers whenever the LED was
     # dimmed. 40 kHz still leaves 10-bit dimming.
@@ -193,9 +195,9 @@ output:
 
 light:
   - platform: monochromatic
-    id: red_led
-    name: Red LED
-    output: red_led_output
+    id: status_led
+    name: ${status_led_name}
+    output: status_led_output
     restore_mode: ALWAYS_OFF
     effects:
       - pulse:

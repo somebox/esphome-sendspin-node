@@ -1,0 +1,117 @@
+# A WS2812 strip or matrix that follows the music, as a package for a node's
+# config (see sendspin-node-led-strip.yaml and sendspin-node-clock-strip.yaml).
+#
+# The LEDs' data comes from GPIO5, through the carrier's WS2812 output (J11)
+# or another 3.3 V to 5 V level shifter, and their VCC is on 5 V. Open J7, or
+# PWM C switches with the data. Music Assistant sends loudness, a spectrum and
+# onsets for the audio it streams (Sendspin's visualizer role);
+# components/sendspin_visualizer receives them and draws the effects. Pick one
+# in Home Assistant:
+#
+#   Music Spectrum  a bar (a block of LEDs on a strip) per band, bass (red)
+#                   to treble (blue); on a matrix with a peak dot that falls
+#                   back a row at a time
+#   Music Ripple    the music's colour (bass red, mids green, treble blue)
+#                   appears in the middle and moves out to the ends
+#   Music Energy    red, green and blue reach out from the middle as far as the
+#                   bass, mids and treble are loud
+#   Music Beat      a flash from the middle on each kick or onset, in the
+#                   music's colour at that moment
+#   Matrix Test     rows of red, green, blue and white from the top (quarters
+#                   from the first LED on a strip), with a dark dot that reads
+#                   along each row, top row first, if the matrix settings match
+#                   the wiring
+#   Wiring Test     the LEDs in data order: the first red, the second green, the
+#                   last blue, and a white dot stepping along the chain
+#
+# The node's config sets the bands (spectrum_bins, f_min, band_tilt) and, for
+# a matrix, its layout, under sendspin_visualizer:. Needs ESPHome 2026.11 for
+# the light's current limit (power_estimation).
+
+substitutions:
+  strip_pin: GPIO5
+  strip_leds: "30"
+  # The order the LEDs take the colours in. Wiring Test shows it: the first
+  # LED should be red, the second green and the last blue.
+  strip_channel_colors: GRB
+  strip_max_current_ma: "80"
+
+esphome:
+  min_version: 2026.11.0
+
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [sendspin_visualizer]
+
+sendspin_visualizer:
+  id: music
+  # Bands evenly spread on a log scale up to 8 kHz. Above that Music
+  # Assistant's A-weighted spectrum was at its -60 dB floor nearly all the
+  # time on recorded music, so a band there would stay dark.
+  spectrum_scale: log
+  f_max: 8kHz
+  rate_max: 30
+
+light:
+  - platform: esp32_rmt_led_strip
+    id: led_strip
+    output_id: led_strip_output
+    name: LED Strip
+    pin:
+      number: ${strip_pin}
+      # Sampled at reset only for the SDIO slave timing, which isn't used.
+      ignore_strapping_warning: true
+    num_leds: ${strip_leds}
+    chipset: WS2812
+    channel_colors: ${strip_channel_colors}
+    # 3 bytes an LED: internal RAM is enough.
+    use_psram: false
+    # All of the ESP32's RMT memory, 512 symbols: a whole frame of up to 21
+    # LEDs (24 bits each and the end) is written before it is sent. A longer
+    # frame goes out half the memory at a time, each half refilled from an
+    # interrupt while the other is sent, which leaves the interrupt 320 us
+    # (120 us at the default 192). On 206ad8's 16-LED matrix, with the
+    # default, a late refill garbled the frame.
+    rmt_symbols: 512
+    restore_mode: RESTORE_DEFAULT_OFF
+    # Caps the LEDs' current, after gamma, by scaling down any frame that would
+    # draw more (WLED's brightness limiter). 206ad8 hung with a 34-LED strip at
+    # about 0.1 A; 80 mA stays below it. Before, a cap in color_correct was
+    # applied before gamma: at 25% with the light at 58% the brightest byte
+    # the LEDs got was 1 of 255, and the effects could show no levels.
+    power_estimation:
+      max_current_ma: ${strip_max_current_ma}
+    # The effects redraw at most every 16 ms (the data comes 30 times a
+    # second). Left at 0 they redraw on every pass of the main loop, which
+    # Sendspin wakes from its own threads, so the matrix got far more frames;
+    # it showed bright white flashes in the effects then, and not in plain
+    # colours.
+    effects:
+      - addressable_lambda:
+          name: Music Spectrum
+          update_interval: 16ms
+          lambda: id(music).render_spectrum(it);
+      - addressable_lambda:
+          name: Music Ripple
+          update_interval: 16ms
+          lambda: id(music).render_ripple(it);
+      - addressable_lambda:
+          name: Music Energy
+          update_interval: 16ms
+          lambda: id(music).render_energy(it);
+      - addressable_lambda:
+          name: Music Beat
+          update_interval: 16ms
+          lambda: id(music).render_beat(it);
+      - addressable_lambda:
+          name: Matrix Test
+          update_interval: 16ms
+          lambda: id(music).render_matrix_test(it);
+      - addressable_lambda:
+          name: Wiring Test
+          update_interval: 16ms
+          lambda: id(music).render_wiring_test(it);
+      - addressable_rainbow:
+          name: Rainbow

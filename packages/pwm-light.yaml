@@ -1,0 +1,33 @@
+# A plain dimmable light on one of the carrier's PWM channels, as a package for
+# a node's config (see sendspin-node-clock-strip.yaml). Not tied to the music.
+#
+# Each PWM channel is an AO3402 MOSFET (100 ohm gate resistor, 10k pull-down,
+# B5819W flyback diode) switching the load's low side to the board's GND; the
+# load's positive side is on HVCC, which comes from its own terminal (U7) and
+# isn't connected to the board's 5 V. Keep the load to about 1.5 A: the
+# MOSFET's drain trace is 0.5 mm wide.
+
+substitutions:
+  # PWM D (jumper J8, terminal U6). PWM C is GPIO5 (J7), if the WS2812
+  # output isn't using it.
+  pwm_light_pin: GPIO33
+  pwm_light_name: Light
+
+output:
+  - platform: ledc
+    id: pwm_light_output
+    pin: ${pwm_light_pin}
+    # Above hearing, as for the status LED: a 12 V light's switched current
+    # is far larger than an LED's, and at ESPHome's default 1 kHz even the
+    # LED was heard in the speakers. ledc channels share a timer in pairs,
+    # in the order they are set up, so this one and the status LED share
+    # one; they must run at the same frequency, or set channel: to part them.
+    frequency: 40kHz
+
+light:
+  - platform: monochromatic
+    id: pwm_light
+    name: ${pwm_light_name}
+    output: pwm_light_output
+    # As it was before a restart or a flash; off the first time.
+    restore_mode: RESTORE_DEFAULT_OFF

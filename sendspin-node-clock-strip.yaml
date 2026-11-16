@@ -1,0 +1,37 @@
+# sendspin-node.yaml plus the clock (packages/clock.yaml), a 30-LED WS2812
+# strip that follows the music (packages/led-strip.yaml) and a 12 V light on
+# PWM D (packages/pwm-light.yaml). This is dfce28's config.
+#
+# The status LED moves off PWM D to GPIO32, which drives it through its
+# resistor; GPIO32 is on a test pad.
+#
+# Needs ESPHome 2026.11 (ht16k33_char, and the strip's current limit). Until
+# it is released:
+#
+#   uvx --from esphome==2026.11.0b4 esphome run sendspin-node-clock-strip.yaml --device sendspin-node-XXXXXX.local
+
+substitutions:
+  status_led_pin: GPIO32
+  status_led_name: Status LED
+  pwm_light_pin: GPIO33
+  pwm_light_name: Light
+  strip_leds: "30"
+
+packages:
+  base: !include sendspin-node.yaml
+  clock: !include packages/clock.yaml
+  strip: !include packages/led-strip.yaml
+  light: !include packages/pwm-light.yaml
+
+sendspin_visualizer:
+  # Six bands of five LEDs, evenly spread on a log scale: 100-208 Hz,
+  # 208-431 Hz, 431-894 Hz, 894 Hz-1.9 kHz, 1.9-3.9 kHz, 3.9-8 kHz. With ten
+  # bands, or with six from 60 Hz, the lowest band sat below the -50 dB gate
+  # about half the time on recorded music, and stayed dark.
+  spectrum_bins: 6
+  f_min: 100Hz
+  # One gain for all bands, with the bass and the top band lifted so their
+  # usual levels are near the mids'. Worked out like 206ad8's, from the same
+  # 15 minutes of 1940s big band; music with more bass or treble may want
+  # less at the ends.
+  band_tilt: [11, 3, 0, 1, 5, 11]

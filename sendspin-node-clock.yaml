@@ -1,0 +1,9 @@
+# sendspin-node.yaml plus a 4-digit clock on I2C (packages/clock.yaml).
+#
+# Needs ESPHome 2026.11.0 or newer, the first version with ht16k33_char.
+#
+#   esphome run sendspin-node-clock.yaml --device sendspin-node-XXXXXX.local
+
+packages:
+  base: !include sendspin-node.yaml
+  clock: !include packages/clock.yaml
