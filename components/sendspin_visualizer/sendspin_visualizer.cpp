@@ -18,7 +18,8 @@ static const char *const TAG = "sendspin_visualizer";
 
 namespace {
 
-// ESPHome 2026.10.2's hub keeps its SendspinClient protected and never adds the visualizer role.
+// ESPHome's hub (2026.10.2 and 2026.11.0b4) keeps its SendspinClient protected and never adds the
+// visualizer role.
 // An explicit template instantiation may name a protected member, so this reaches the hub's
 // client_ without changing the hub. Replace it with SendspinHub::set_visualizer() once
 // esphome/esphome#19276 is in a release.
@@ -71,6 +72,12 @@ void SendspinVisualizer::set_spectrum(uint8_t bins, uint16_t f_min, uint16_t f_m
   };
 }
 
+void SendspinVisualizer::set_band_tilt(const std::vector<float> &tilt_db) {
+  for (size_t i = 0; i < tilt_db.size() && i < MAX_SPECTRUM_BINS; i++) {
+    this->tilt_db_[i] = tilt_db[i];
+  }
+}
+
 // THREAD CONTEXT: Main loop, after the hub's setup() made the client and before its loop() starts it
 void SendspinVisualizer::setup() {
   auto &client = this->parent_->*hub_client_member();
@@ -105,6 +112,15 @@ void SendspinVisualizer::dump_config() {
                 static_cast<int>(this->config_.display_offset_ms),
                 static_cast<unsigned>(this->config_.support.buffer_capacity),
                 this->matrix_width_ > 0 ? "matrix" : "strip");
+  if (spectrum.has_value()) {
+    std::string tilt;
+    for (uint8_t b = 0; b < spectrum->n_disp_bins && b < MAX_SPECTRUM_BINS; b++) {
+      char db[8];
+      snprintf(db, sizeof(db), " %+.0f", this->tilt_db_[b]);
+      tilt += db;
+    }
+    ESP_LOGCONFIG(TAG, "  Band tilt (dB):%s", tilt.c_str());
+  }
   if (this->matrix_width_ > 0) {
     ESP_LOGCONFIG(TAG, "  Matrix: %ux%u, first LED %s %s, along the %s%s", this->matrix_width_, this->matrix_height_,
                   this->flip_y_ ? "bottom" : "top", this->flip_x_ ? "right" : "left",
@@ -301,7 +317,38 @@ float SendspinVisualizer::matrix_radius_(uint8_t x, uint8_t y) const {
   return corner > 0.0f ? std::hypot(x - cx, y - cy) / corner : 0.0f;
 }
 
-// --- Effects --------------------------------------------------------------------------------
+void SendspinVisualizer::build_distances_(int32_t size) {
+  this->distance_size_ = size;
+  const int32_t leds = std::min<int32_t>(size, MAX_LEDS);
+  std::fill(this->distance_table_.begin(), this->distance_table_.end(), 1.0f);
+  if (this->matrix_width_ > 0) {
+    for (uint8_t y = 0; y < this->matrix_height_; y++) {
+      for (uint8_t x = 0; x < this->matrix_width_; x++) {
+        const int32_t i = this->matrix_index_(x, y);
+        if (i < leds) {
+          this->distance_table_[i] = this->matrix_radius_(x, y);
+        }
+      }
+    }
+  } else {
+    const float half = (leds - 1) / 2.0f;
+    for (int32_t i = 0; i < leds; i++) {
+      this->distance_table_[i] = half > 0.0f ? std::fabs(i - half) / half : 0.0f;
+    }
+  }
+  // Stretch so the innermost LEDs (the middle four of a 4x4) are at 0 and the outermost at 1.
+  float lo = 1.0f;
+  float hi = 0.0f;
+  for (int32_t i = 0; i < leds; i++) {
+    lo = std::min(lo, this->distance_table_[i]);
+    hi = std::max(hi, this->distance_table_[i]);
+  }
+  for (int32_t i = 0; i < leds; i++) {
+    this->distance_table_[i] = hi > lo ? (this->distance_table_[i] - lo) / (hi - lo) : 0.0f;
+  }
+}
+
+// --- Levels -------------------------------------------------------------------------------
 
 float SendspinVisualizer::frame_seconds_() {
   const uint32_t now = millis();
@@ -310,101 +357,132 @@ float SendspinVisualizer::frame_seconds_() {
   return clamp(dt, 0.0f, 0.1f);
 }
 
-float SendspinVisualizer::update_level_(float dt) {
-  // The meter shows the top 30 dB below a ceiling that follows the music's recent peak, falling
-  // 2 dB a second and never below -33 dB, so a quiet passage does not fill the meter with noise.
-  constexpr float RANGE = 30.0f * DB;
-  constexpr float MIN_CEILING = 27.0f * DB;
-  const float v = this->streaming_ ? this->loudness() : 0.0f;
-  this->level_ceiling_ = std::max({v, this->level_ceiling_ - 2.0f * DB * dt, MIN_CEILING});
-  const float target = clamp((v - (this->level_ceiling_ - RANGE)) / RANGE, 0.0f, 1.0f);
-  // Rises at once, falls with a 150 ms time constant.
-  this->level_ = std::max(target, this->level_ * std::exp(-dt / 0.15f));
-
-  // The peak marker holds for 400 ms, then falls the meter's height in a second.
-  const uint32_t now = millis();
-  if (this->level_ >= this->level_dot_) {
-    this->level_dot_ = this->level_;
-    this->level_dot_ms_ = now;
-  } else if (now - this->level_dot_ms_ > 400) {
-    this->level_dot_ = std::max(0.0f, this->level_dot_ - dt);
-  }
-  return this->level_;
-}
-
-uint8_t SendspinVisualizer::update_bands_(float dt) {
-  // Each band shows its top 24 dB below its own recent peak, which falls 3 dB a second and never
-  // below -39 dB. The A-weighting leaves the bass bands far below the mids; scaling each band to
-  // itself shows them anyway.
-  constexpr float MIN_PEAK = 21.0f * DB;
+void SendspinVisualizer::update_levels_(float dt) {
+  // One gain for every band, as in WLED's and scottlawsonbc's effects, so the spectrum keeps its
+  // shape: each band, after its tilt, is shown within a 24 dB window whose top follows the loudest
+  // band, rising at once and falling 2.5 dB a second, and never below -40 dB, so a quiet passage
+  // doesn't fill the LEDs with noise. Bands under -50 dB (before the tilt) are gated off. Music
+  // Assistant already smooths each band over about 65 ms on the way up; the shown level falls with
+  // a 120 ms time constant. With the tilt the 4x4's columns used their full height on recorded
+  // music: the bass column 0 to 4 rows in 14/26/29/23/8% of frames.
+  constexpr float WINDOW_DB = 24.0f;
+  constexpr float FALL_DB_PER_S = 2.5f;
+  constexpr float MIN_CEILING_DB = -40.0f;
+  constexpr float GATE_DB = -50.0f;
+  constexpr float GATED = -1000.0f;
+  constexpr float RELEASE_S = 0.12f;
   const uint8_t bands = this->streaming_ ? this->spectrum_size_ : 0;
+  std::array<float, MAX_SPECTRUM_BINS> tilted{};
+  float loudest = MIN_CEILING_DB;
   for (uint8_t b = 0; b < bands; b++) {
-    this->band_peak_[b] = std::max({this->spectrum(b), this->band_peak_[b] - 3.0f * DB * dt, MIN_PEAK});
+    const float db = this->spectrum(b) * 60.0f - 60.0f;
+    tilted[b] = db < GATE_DB ? GATED : db + this->tilt_db_[b];
+    loudest = std::max(loudest, tilted[b]);
   }
-  return bands;
+  this->ceiling_db_ = std::max(loudest, this->ceiling_db_ - FALL_DB_PER_S * dt);
+  const float floor_db = this->ceiling_db_ - WINDOW_DB;
+  const float release = std::exp(-dt / RELEASE_S);
+  for (uint8_t b = 0; b < MAX_SPECTRUM_BINS; b++) {
+    const float target = b < bands ? clamp((tilted[b] - floor_db) / WINDOW_DB, 0.0f, 1.0f) : 0.0f;
+    this->shown_[b] = std::max(target, this->shown_[b] * release);
+  }
 }
 
-float SendspinVisualizer::band_level_(uint8_t band) const {
-  constexpr float RANGE = 24.0f * DB;
-  return clamp((this->spectrum(band) - (this->band_peak_[band] - RANGE)) / RANGE, 0.0f, 1.0f);
+SendspinVisualizer::Rgb SendspinVisualizer::band_groups_() const {
+  const uint8_t n = this->streaming_ ? this->spectrum_size_ : 0;
+  if (n == 0) {
+    // No spectrum: the loudness in the same 24 dB window below -26 dB, on all three.
+    const float v = this->streaming_ ? clamp((this->loudness() - 10.0f * DB) / (24.0f * DB), 0.0f, 1.0f) : 0.0f;
+    return Rgb{v, v, v};
+  }
+  // The lowest quarter of the bands is the bass, the top quarter the treble, the rest the mids; with
+  // 4 bands, one, two and one.
+  const uint8_t quarter = std::max<uint8_t>(1, n / 4);
+  const uint8_t treble_start = std::max<uint8_t>(quarter, n - quarter);
+  Rgb groups;
+  bool has_mids = false;
+  for (uint8_t b = 0; b < n; b++) {
+    const float v = this->shown_[b];
+    if (b < quarter) {
+      groups.r = std::max(groups.r, v);
+    } else if (b >= treble_start) {
+      groups.b = std::max(groups.b, v);
+    } else {
+      groups.g = std::max(groups.g, v);
+      has_mids = true;
+    }
+  }
+  if (treble_start >= n) {
+    groups.b = groups.r;
+  }
+  if (!has_mids) {
+    groups.g = std::max(groups.r, groups.b);
+  }
+  return groups;
 }
 
-void SendspinVisualizer::update_beat_() {
-  // Beats when Music Assistant sends them; otherwise kicks in the bass band; without a spectrum,
-  // the stronger onsets, at most one every 150 ms, so hi-hats don't make it flicker.
-  const uint32_t stamp = this->beat_stamp_();
-  if (!this->streaming_ || stamp == 0 || stamp == this->last_beat_seen_) {
-    return;
+SendspinVisualizer::Rgb SendspinVisualizer::music_color_(const Rgb &groups, float level) {
+  // No squaring for contrast as scottlawsonbc does: the light's gamma (2.8) already pulls the weaker
+  // colours down, and the mix keeps a hue between them (bass and mids give yellow).
+  const float strongest = std::max({groups.r, groups.g, groups.b});
+  if (strongest < 0.001f) {
+    return Rgb{};
   }
-  const bool onsets_only = !this->has_beats_ && this->spectrum_size_ == 0;
-  const bool strong_enough = !onsets_only || this->onset_strength() >= 0.35f;
-  const bool spaced = this->last_beat_seen_ == 0 || stamp - this->last_beat_seen_ >= 150;
-  if (!strong_enough || !spaced) {
-    return;
-  }
-  const bool downbeat = this->last_beat_was_downbeat();
-  this->previous_flash_ = this->flash_;
-  this->flash_.start_ms = millis();
-  this->flash_.peak = downbeat ? 1.0f : 0.7f;
-  this->flash_.hue = (this->previous_flash_.hue + (downbeat ? 90 : 35)) % 360;
-  this->last_beat_seen_ = stamp;
+  const float scale = level / strongest;
+  return Rgb{groups.r * scale, groups.g * scale, groups.b * scale};
 }
 
-float SendspinVisualizer::Flash::at(uint32_t now, float delay_ms) const {
-  if (this->start_ms == 0) {
-    return 0.0f;
-  }
-  const float age_ms = static_cast<int32_t>(now - this->start_ms) - delay_ms;
-  return age_ms < 0.0f ? 0.0f : this->peak * std::exp(-age_ms / 180.0f);
+// --- Effects --------------------------------------------------------------------------------
+
+namespace {
+
+Color to_color(float r, float g, float b) {
+  return Color(static_cast<uint8_t>(clamp(r, 0.0f, 1.0f) * 255.0f + 0.5f),
+               static_cast<uint8_t>(clamp(g, 0.0f, 1.0f) * 255.0f + 0.5f),
+               static_cast<uint8_t>(clamp(b, 0.0f, 1.0f) * 255.0f + 0.5f));
 }
 
-Color SendspinVisualizer::beat_color_(uint32_t now, float delay_ms, float glow) const {
-  const float current = this->flash_.at(now, delay_ms);
-  const float previous = this->previous_flash_.at(now, delay_ms);
-  // The wave of a new beat replaces the old one's tail as it passes.
-  return current >= previous ? hsv(this->flash_.hue, glow + current) : hsv(this->previous_flash_.hue, glow + previous);
-}
+/// Red for the bass, through yellow and green, to blue for the treble.
+int band_hue(int32_t index, int32_t count) { return count > 1 ? 220 * index / (count - 1) : 0; }
+
+}  // namespace
 
 void SendspinVisualizer::render_spectrum(light::AddressableLight &it) {
   const float dt = this->frame_seconds_();
-  const uint8_t bands = this->update_bands_(dt);
-  const float release = std::exp(-dt / 0.12f);
+  this->update_levels_(dt);
+  const uint8_t bands = this->streaming_ ? this->spectrum_size_ : 0;
   const int32_t size = it.size();
   it.all() = Color::BLACK;
 
   if (this->matrix_width_ > 0) {
-    // One bar per column, bass on the left, rising from the bottom row.
+    // A bar per band rising from the bottom row, bass on the left; the top LED of a bar is lit as
+    // far as the level reaches into it. The peak dot holds 300 ms, then falls a row every 250 ms.
     const uint8_t w = this->matrix_width_;
     const uint8_t h = this->matrix_height_;
+    const uint32_t now = millis();
+    const Color marker(180, 180, 180);
     for (uint8_t x = 0; x < w; x++) {
-      const float target = bands > 0 ? this->band_level_(x * bands / w) : 0.0f;
-      float &level = this->led_level_[x];
-      level = std::max(target, level * release);
-      const int hue = 270 * x / std::max<int>(w - 1, 1);
-      for (uint8_t y = 0; y < h; y++) {
-        const int32_t i = this->matrix_index_(x, y);
+      const float level = bands > 0 ? this->shown_[x * bands / w] : 0.0f;
+      float &dot = this->peak_dot_[x];
+      if (level >= dot) {
+        dot = level;
+        this->peak_dot_ms_[x] = now;
+      } else if (now - this->peak_dot_ms_[x] > 300) {
+        dot = std::max(0.0f, dot - dt * 4.0f / h);
+      }
+      const int hue = band_hue(x, w);
+      const float lit = level * h;
+      for (uint8_t row = 0; row < h; row++) {
+        const int32_t i = this->matrix_index_(x, h - 1 - row);
         if (i < size) {
-          it[i] = hsv(hue, clamp(level * h - (h - 1 - y), 0.0f, 1.0f));
+          it[i] = hsv(hue, clamp(lit - row, 0.0f, 1.0f));
+        }
+      }
+      const int dot_row = static_cast<int>(dot * h - 0.001f);
+      if (dot > 0.1f && dot_row < h && lit < dot_row + 0.5f) {
+        const int32_t i = this->matrix_index_(x, h - 1 - dot_row);
+        if (i < size) {
+          it[i] = marker;
         }
       }
     }
@@ -415,85 +493,139 @@ void SendspinVisualizer::render_spectrum(light::AddressableLight &it) {
   // One LED per band, stretched or squeezed to the strip.
   const int32_t leds = std::min<int32_t>(size, MAX_LEDS);
   for (int32_t i = 0; i < leds; i++) {
-    const float target = bands > 0 ? this->band_level_(i * bands / leds) : 0.0f;
-    float &level = this->led_level_[i];
-    level = std::max(target, level * release);
-    // Red for the bass to violet for the treble.
-    it[i] = hsv(270 * i / std::max<int32_t>(leds - 1, 1), level);
+    const float level = bands > 0 ? this->shown_[i * bands / leds] : 0.0f;
+    it[i] = hsv(band_hue(i, leds), level);
   }
   this->note_frame_(it);
 }
 
-void SendspinVisualizer::render_level(light::AddressableLight &it) {
-  const float level = this->update_level_(this->frame_seconds_());
-  const int32_t size = it.size();
-  const Color marker(160, 160, 160);
+void SendspinVisualizer::render_ripple(light::AddressableLight &it) {
+  // scottlawsonbc's Scroll: the newest colour in the middle, older ones further out. It takes 240 ms
+  // to reach the outermost LEDs, fading to half on the way.
+  constexpr float SPAN_MS = 240.0f;
+  constexpr float FADE_MS = 350.0f;
+  this->update_levels_(this->frame_seconds_());
+  const uint32_t now = millis();
+  const Rgb groups = this->band_groups_();
+  this->history_head_ = (this->history_head_ + 1) % this->history_.size();
+  this->history_[this->history_head_] =
+      Sample{now, music_color_(groups, std::max({groups.r, groups.g, groups.b}))};
 
-  if (this->matrix_width_ > 0) {
-    // Rings from the centre outwards: green in the middle, yellow, red in the corners. The edge of
-    // the lit area is soft, so the meter moves smoothly across the few rings a small grid has.
-    constexpr float SOFT = 0.35f;
-    it.all() = Color::BLACK;
-    for (uint8_t y = 0; y < this->matrix_height_; y++) {
-      for (uint8_t x = 0; x < this->matrix_width_; x++) {
-        const int32_t i = this->matrix_index_(x, y);
-        if (i >= size) {
-          continue;
-        }
-        const float r = this->matrix_radius_(x, y);
-        const float lit = clamp((level * (1.0f + SOFT) - r) / SOFT, 0.0f, 1.0f);
-        const int hue = r < 0.5f ? 120 : r < 0.85f ? 60 : 0;
-        const bool on_marker = this->level_dot_ > 0.02f && std::fabs(r - this->level_dot_) < 0.2f;
-        it[i] = on_marker && lit < 0.5f ? marker : hsv(hue, lit);
+  const int32_t size = it.size();
+  if (size != this->distance_size_) {
+    this->build_distances_(size);
+  }
+  it.all() = Color::BLACK;
+  const int32_t leds = std::min<int32_t>(size, MAX_LEDS);
+  for (int32_t i = 0; i < leds; i++) {
+    const float delay_ms = this->distance_(i) * SPAN_MS;
+    // The newest colour at least delay_ms old.
+    for (size_t k = 0; k < this->history_.size(); k++) {
+      const Sample &sample = this->history_[(this->history_head_ + this->history_.size() - k) % this->history_.size()];
+      if (sample.ms == 0) {
+        break;
+      }
+      if (now - sample.ms >= delay_ms) {
+        const float fade = std::exp(-delay_ms / FADE_MS);
+        it[i] = to_color(sample.color.r * fade, sample.color.g * fade, sample.color.b * fade);
+        break;
       }
     }
-    this->note_frame_(it);
-    return;
-  }
-
-  // Both halves grow from the middle; an odd strip shares its middle LED.
-  const int32_t half = (size + 1) / 2;
-  const float lit = level * half;
-  const int32_t dot = this->level_dot_ > 0.02f ? std::min<int32_t>(this->level_dot_ * half, half - 1) : -1;
-  for (int32_t k = 0; k < half; k++) {
-    const float position = static_cast<float>(k) / half;
-    const int hue = position < 0.6f ? 120 : position < 0.85f ? 60 : 0;
-    const Color color = k == dot && lit < k + 1 ? marker : hsv(hue, clamp(lit - k, 0.0f, 1.0f));
-    it[(size - 1) / 2 - k] = color;
-    it[size / 2 + k] = color;
   }
   this->note_frame_(it);
+}
+
+void SendspinVisualizer::render_energy(light::AddressableLight &it) {
+  // scottlawsonbc's Energy: each of bass (red), mids (green) and treble (blue) reaches from the
+  // middle outwards as far as it is loud, brighter the louder it is; a full band reaches the corners.
+  this->update_levels_(this->frame_seconds_());
+  const Rgb groups = this->band_groups_();
+  const int32_t size = it.size();
+  if (size != this->distance_size_) {
+    this->build_distances_(size);
+  }
+  auto reach = [](float level, float distance) { return clamp((1.25f * level - distance) / 0.25f, 0.0f, 1.0f); };
+  it.all() = Color::BLACK;
+  const int32_t leds = std::min<int32_t>(size, MAX_LEDS);
+  for (int32_t i = 0; i < leds; i++) {
+    const float d = this->distance_(i);
+    it[i] = to_color(groups.r * reach(groups.r, d), groups.g * reach(groups.g, d), groups.b * reach(groups.b, d));
+  }
+  this->note_frame_(it);
+}
+
+void SendspinVisualizer::update_beat_(const Rgb &groups) {
+  // Flashes on Music Assistant's beats when it sends them, on kicks in the bass band, and on its
+  // onsets (scaled by their strength), at most one every 100 ms.
+  if (!this->streaming_) {
+    return;
+  }
+  float peak = 0.0f;
+  if (this->has_beats_) {
+    const uint32_t stamp = this->beat_ms_.load(std::memory_order_relaxed);
+    if (stamp != 0 && stamp != this->last_beat_seen_) {
+      this->last_beat_seen_ = stamp;
+      peak = this->last_beat_was_downbeat() ? 1.0f : 0.8f;
+    }
+  }
+  const uint32_t kick = this->kick_ms_.load(std::memory_order_relaxed);
+  if (this->spectrum_size_ > 0 && kick != 0 && kick != this->last_kick_seen_) {
+    this->last_kick_seen_ = kick;
+    peak = std::max(peak, this->has_beats_ ? 0.6f : 1.0f);
+  }
+  const uint32_t onset = this->onset_ms_.load(std::memory_order_relaxed);
+  if (onset != 0 && onset != this->last_onset_seen_) {
+    this->last_onset_seen_ = onset;
+    peak = std::max(peak, 0.35f + 0.65f * this->onset_strength());
+  }
+  const uint32_t now = millis();
+  if (peak <= 0.0f || (this->flash_.start_ms != 0 && now - this->flash_.start_ms < 100)) {
+    return;
+  }
+  Rgb color = music_color_(groups, 1.0f);
+  if (std::max({color.r, color.g, color.b}) < 0.001f) {
+    color = Rgb{1.0f, 0.4f, 0.0f};
+  }
+  this->previous_flash_ = this->flash_;
+  this->flash_ = Flash{now, peak, color};
+}
+
+float SendspinVisualizer::Flash::at(uint32_t now, float delay_ms) const {
+  if (this->start_ms == 0) {
+    return 0.0f;
+  }
+  const float age_ms = static_cast<int32_t>(now - this->start_ms) - delay_ms;
+  return age_ms < 0.0f ? 0.0f : this->peak * std::exp(-age_ms / 180.0f);
 }
 
 void SendspinVisualizer::render_beat(light::AddressableLight &it) {
-  const float level = this->update_level_(this->frame_seconds_());
-  this->update_beat_();
+  // Each flash spreads from the middle and reaches the outermost LEDs 120 ms later, over a glow in
+  // the music's colour at 15% of its level.
+  constexpr float SPREAD_MS = 120.0f;
+  this->update_levels_(this->frame_seconds_());
+  const Rgb groups = this->band_groups_();
+  this->update_beat_(groups);
+  const Rgb glow = music_color_(groups, 0.15f * std::max({groups.r, groups.g, groups.b}));
   const uint32_t now = millis();
-  // A glow that follows the loudness, under the flash.
-  const float glow = 0.15f * level;
   const int32_t size = it.size();
-
-  if (this->matrix_width_ > 0) {
-    // Each flash spreads from the centre and reaches the corners 150 ms later.
-    constexpr float SPREAD_MS = 150.0f;
-    it.all() = Color::BLACK;
-    for (uint8_t y = 0; y < this->matrix_height_; y++) {
-      for (uint8_t x = 0; x < this->matrix_width_; x++) {
-        const int32_t i = this->matrix_index_(x, y);
-        if (i < size) {
-          it[i] = this->beat_color_(now, this->matrix_radius_(x, y) * SPREAD_MS, glow);
-        }
-      }
-    }
-    this->note_frame_(it);
-    return;
+  if (size != this->distance_size_) {
+    this->build_distances_(size);
   }
-
-  it.all() = this->beat_color_(now, 0.0f, glow);
+  it.all() = Color::BLACK;
+  const int32_t leds = std::min<int32_t>(size, MAX_LEDS);
+  for (int32_t i = 0; i < leds; i++) {
+    const float delay_ms = this->distance_(i) * SPREAD_MS;
+    const float current = this->flash_.at(now, delay_ms);
+    const float previous = this->previous_flash_.at(now, delay_ms);
+    // The wave of a new flash replaces the old one's tail as it passes.
+    const Flash &flash = current >= previous ? this->flash_ : this->previous_flash_;
+    const float v = std::max(current, previous);
+    it[i] = to_color(glow.r + flash.color.r * v, glow.g + flash.color.g * v, glow.b + flash.color.b * v);
+  }
   this->note_frame_(it);
 }
 
-void SendspinVisualizer::render_test(light::AddressableLight &it) {
+void SendspinVisualizer::render_matrix_test(light::AddressableLight &it) {
   // Red, green, blue and white, one per row (or per quarter of a strip) from the top; a dark dot
   // moves a quarter of a second per LED.
   static const Color COLORS[] = {Color(255, 0, 0), Color(0, 255, 0), Color(0, 0, 255), Color(255, 255, 255)};
@@ -524,6 +656,23 @@ void SendspinVisualizer::render_test(light::AddressableLight &it) {
       it[i] = COLORS[i * 4 / size];
     }
   }
+  this->note_frame_(it);
+}
+
+void SendspinVisualizer::render_wiring_test(light::AddressableLight &it) {
+  const int32_t size = it.size();
+  it.all() = Color::BLACK;
+  if (size == 0) {
+    return;
+  }
+  it[0] = Color(255, 0, 0);
+  if (size > 1) {
+    it[1] = Color(0, 255, 0);
+  }
+  if (size > 2) {
+    it[size - 1] = Color(0, 0, 255);
+  }
+  it[(millis() / 300) % size] = Color(255, 255, 255);
   this->note_frame_(it);
 }
 

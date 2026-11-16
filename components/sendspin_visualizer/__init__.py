@@ -2,15 +2,20 @@
 
 Music Assistant analyses the audio it streams and sends loudness, a spectrum,
 onsets and (once its audio analysis has the track) beats, each stamped with its
-playback time. ESPHome 2026.10.2 can ask for the visualizer role but never adds
-it to the Sendspin client; esphome/esphome#19276 does. Until that is released,
-this component adds the role itself, keeps the latest values, and draws effects
-on an addressable light.
+playback time. ESPHome (2026.10.2, 2026.11.0b4) can ask for the visualizer
+role but never adds it to the Sendspin client; esphome/esphome#19276 does.
+Until that is released, this component adds the role itself, keeps the latest
+values, and draws effects on an addressable light: render_spectrum,
+render_ripple, render_energy, render_beat, render_matrix_test and
+render_wiring_test.
 
     sendspin_visualizer:
       id: music
       spectrum_bins: 4       # one band per column
       spectrum_scale: log
+      f_min: 60Hz
+      f_max: 8kHz
+      band_tilt: [9, 3, 0, 3]
       matrix:                # leave out for a strip
         width: 4
         height: 4
@@ -36,6 +41,7 @@ from esphome.types import ConfigType
 
 DEPENDENCIES = ["sendspin", "light"]
 
+CONF_BAND_TILT = "band_tilt"
 CONF_BUFFER_CAPACITY = "buffer_capacity"
 CONF_DISPLAY_OFFSET = "display_offset"
 CONF_F_MAX = "f_max"
@@ -138,6 +144,14 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_F_MAX, default="16kHz"): cv.All(
                 cv.frequency, cv.float_range(min=10, max=20000)
             ),
+            # dB added to each band, lowest first, before one gain is applied
+            # to all of them; bands past the list get none. Music Assistant's
+            # A-weighting leaves the bass well below the mids; this evens out
+            # their usual levels, as WLED's per-band "pink" factors do.
+            cv.Optional(CONF_BAND_TILT, default=[]): cv.All(
+                cv.ensure_list(cv.float_range(min=-30, max=30)),
+                cv.Length(max=MAX_SPECTRUM_BINS),
+            ),
             # Hands each value over this much before its playback time, to
             # cover the main loop's wait and the strip's write.
             cv.Optional(
@@ -174,6 +188,8 @@ async def to_code(config: ConfigType) -> None:
                 config[CONF_SPECTRUM_SCALE],
             )
         )
+    if config[CONF_BAND_TILT]:
+        cg.add(var.set_band_tilt([float(db) for db in config[CONF_BAND_TILT]]))
     cg.add(var.set_display_offset_ms(config[CONF_DISPLAY_OFFSET].total_milliseconds))
     cg.add(var.set_buffer_capacity(config[CONF_BUFFER_CAPACITY]))
     if (matrix := config.get(CONF_MATRIX)) is not None:

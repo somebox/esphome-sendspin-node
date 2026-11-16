@@ -20,7 +20,7 @@ namespace esphome::sendspin_visualizer {
 
 /// Most spectrum bands kept; matches MAX_SPECTRUM_BINS in __init__.py.
 static constexpr uint8_t MAX_SPECTRUM_BINS = 64;
-/// Most LEDs the effects track per-LED state for; LEDs past this stay dark.
+/// Most LEDs the effects draw; LEDs past this stay dark. Matches MAX_LEDS in __init__.py.
 static constexpr uint16_t MAX_LEDS = 256;
 
 /// Receives Sendspin visualizer data and draws it on an addressable light.
@@ -30,8 +30,12 @@ static constexpr uint16_t MAX_LEDS = 256;
 /// store atomics. Stream start/end/clear, the getters and the render functions run on the main
 /// loop.
 ///
-/// All levels are 0 to 1, linear in dB from -60 dB (or silence) to full scale, A-weighted, as the
-/// server measures them before the node's own volume.
+/// Music Assistant sends loudness and the spectrum A-weighted, 0 to 1 linear in dB from -60 dB to
+/// full scale, measured before the node's own volume, and already smoothed (an average of each
+/// frame with the one before). The effects follow the practice of WLED's sound-reactive effects and
+/// scottlawsonbc's audio-reactive-led-strip: one gain shared by all bands (so the spectrum keeps
+/// its shape), a fixed tilt per band, a gate against noise, a fast attack and a slower release;
+/// brightness and the current limit are applied after gamma, by the light (power_estimation).
 class SendspinVisualizer : public sendspin_::SendspinChild, public sendspin::VisualizerRoleListener {
  public:
   void setup() override;
@@ -39,6 +43,9 @@ class SendspinVisualizer : public sendspin_::SendspinChild, public sendspin::Vis
 
   void set_rate_max(uint16_t rate_max) { this->config_.stream.rate_max = rate_max; }
   void set_spectrum(uint8_t bins, uint16_t f_min, uint16_t f_max, sendspin::VisualizerSpectrumScale scale);
+  /// dB added to each band before the shared gain, low band first; bands past the list get none.
+  /// Evens out the bands' usual levels (Music Assistant's A-weighting leaves the bass far down).
+  void set_band_tilt(const std::vector<float> &tilt_db);
   /// Lays the effects out on a grid of width x height LEDs instead of along a line. flip_x and flip_y:
   /// the first LED is at the right, or at the bottom. columns: the second LED is above or below the
   /// first, not beside it. serpentine: each row (or column) runs the other way from the one before.
@@ -48,8 +55,8 @@ class SendspinVisualizer : public sendspin_::SendspinChild, public sendspin::Vis
 
   /// True between the server's visualizer stream start and its end.
   bool is_streaming() const { return this->streaming_; }
-  /// True when the stream carries beats. Music Assistant adds them once its audio analysis has
-  /// the track, and leaves them out for tracks it cannot analyse.
+  /// True when the stream carries beats. Music Assistant sends them only with its Smart Fades
+  /// provider installed, and only for tracks it has analysed.
   bool has_beats() const { return this->has_beats_; }
 
   float loudness() const;
@@ -57,27 +64,32 @@ class SendspinVisualizer : public sendspin_::SendspinChild, public sendspin::Vis
   /// lowest spectrum band jumping), or without a spectrum, since the last onset.
   uint32_t ms_since_beat() const;
   bool last_beat_was_downbeat() const { return this->has_beats_ && this->downbeat_.load(std::memory_order_relaxed); }
-  /// Milliseconds since the last onset (a transient, independent of the beat), and its strength.
+  /// Milliseconds since the last onset (a jump in energy, independent of the beat), and its strength.
   uint32_t ms_since_onset() const { return elapsed_ms_(this->onset_ms_.load(std::memory_order_relaxed)); }
   float onset_strength() const { return this->onset_strength_.load(std::memory_order_relaxed) / 255.0f; }
   /// Spectrum bands, low to high frequency, as the server sends them.
   uint8_t spectrum_size() const { return this->spectrum_size_; }
   float spectrum(uint8_t band) const;
 
-  /// Each band scaled to its own recent peak, red for the bass to violet for the treble. On a strip,
-  /// one LED per band (stretched or squeezed to the strip); on a matrix, one bar per column, bass on
-  /// the left.
+  /// A bar per band, bass red on the left to treble blue, with a peak dot that falls a row every
+  /// 250 ms; on a strip, one LED per band.
   void render_spectrum(light::AddressableLight &it);
-  /// A level meter with a falling peak marker, green to red: from the middle of a strip outwards, or
-  /// in rings from the centre of a matrix.
-  void render_level(light::AddressableLight &it);
-  /// The LEDs flash on each beat (see ms_since_beat()) and step to the next colour; downbeats flash
-  /// brighter. On a matrix the flash spreads from the centre to the corners.
+  /// The music's colour (bass red, mids green, treble blue) at its loudness, appearing in the
+  /// middle and moving out to the edges, fading as it goes (scottlawsonbc's Scroll).
+  void render_ripple(light::AddressableLight &it);
+  /// Red, green and blue reaching out from the middle as far as the bass, mids and treble are loud
+  /// (scottlawsonbc's Energy).
+  void render_energy(light::AddressableLight &it);
+  /// A flash from the middle outwards on each beat, kick or onset, in the music's colour at that
+  /// moment, over a glow that follows the loudness.
   void render_beat(light::AddressableLight &it);
   /// Red, green, blue and white, one per row from the top (on a strip, one per quarter from the first
   /// LED), with a dark dot that moves a quarter of a second per LED. On a matrix the dot reads along
-  /// each row, top row first. Shows whether the channel order and the matrix settings match the LEDs.
-  void render_test(light::AddressableLight &it);
+  /// each row, top row first, if the matrix settings match the wiring.
+  void render_matrix_test(light::AddressableLight &it);
+  /// The LEDs in the order the data reaches them, whatever the matrix settings: the first LED red,
+  /// the second green, the last blue, and a white dot stepping along the chain every 300 ms.
+  void render_wiring_test(light::AddressableLight &it);
 
   // VisualizerRoleListener, drain thread
   void on_loudness(int64_t client_timestamp, uint16_t loudness) override;
@@ -90,24 +102,32 @@ class SendspinVisualizer : public sendspin_::SendspinChild, public sendspin::Vis
   void on_visualizer_stream_clear() override;
 
  protected:
+  /// Linear red, green and blue, 0 to 1 each.
+  struct Rgb {
+    float r{0.0f};
+    float g{0.0f};
+    float b{0.0f};
+  };
+
   /// Milliseconds since a stored millis() stamp; UINT32_MAX when nothing has been stored.
   static uint32_t elapsed_ms_(uint32_t stamp);
   /// Seconds since the previous render, capped so a stall does not jump the decays.
   float frame_seconds_();
-  /// The loudness scaled to its recent peak and smoothed, 0 to 1; also moves the peak marker.
-  float update_level_(float dt);
-  /// Follows each band's recent peak; returns the number of bands to draw.
-  uint8_t update_bands_(float dt);
-  /// A band scaled to its recent peak, 0 to 1.
-  float band_level_(uint8_t band) const;
-  /// Starts a flash on a new beat, kick or strong onset (see ms_since_beat()).
-  void update_beat_();
+  /// Moves the shared ceiling and each band's shown level on by dt; called once per frame.
+  void update_levels_(float dt);
+  /// The bass, mids and treble, 0 to 1, from the shown levels; with no spectrum, the loudness.
+  Rgb band_groups_() const;
+  /// The bass, mids and treble as red, green and blue, scaled so the strongest is at `level`.
+  static Rgb music_color_(const Rgb &groups, float level);
+  /// Each LED's distance from the middle, 0 for the innermost LEDs to 1 for the outermost.
+  float distance_(int32_t i) const { return i < MAX_LEDS ? this->distance_table_[i] : 1.0f; }
+  void build_distances_(int32_t size);
+  /// Starts a flash on a new beat, kick or onset.
+  void update_beat_(const Rgb &groups);
   /// The millis() stamp of the last beat, or of what stands in for beats (see ms_since_beat()).
   uint32_t beat_stamp_() const;
-  /// Finds kicks in the lowest spectrum band, for when the stream has no beats.
+  /// Finds kicks in the lowest spectrum band.
   void detect_kick_(int64_t client_timestamp, float bass);
-  /// The flash colour delay_ms after the beat, over the glow.
-  Color beat_color_(uint32_t now, float delay_ms, float glow) const;
   /// LED index of grid cell (x, y), x counted from the left and y from the top.
   int32_t matrix_index_(uint8_t x, uint8_t y) const;
   /// A cell's distance from the grid's centre, 0 to 1 in the corners.
@@ -128,6 +148,7 @@ class SendspinVisualizer : public sendspin_::SendspinChild, public sendspin::Vis
   bool flip_y_{false};
   bool columns_{false};
   bool serpentine_{false};
+  std::array<float, MAX_SPECTRUM_BINS> tilt_db_{};
 
   // Written on the drain thread, read on the main loop.
   std::atomic<uint16_t> loudness_{0};
@@ -156,23 +177,35 @@ class SendspinVisualizer : public sendspin_::SendspinChild, public sendspin::Vis
 
   // Render state, main loop only.
   uint32_t last_render_ms_{0};
-  std::array<float, MAX_SPECTRUM_BINS> band_peak_{};
-  std::array<float, MAX_LEDS> led_level_{};
-  float level_{0.0f};
-  float level_ceiling_{0.0f};
-  float level_dot_{0.0f};
-  uint32_t level_dot_ms_{0};
-  uint32_t last_beat_seen_{0};
-  /// A beat's flash: when it started, how bright, and in what colour.
+  /// The loudest band's level, tilted, in dB; the top of the window every band is shown in.
+  float ceiling_db_{-40.0f};
+  /// Each band 0 to 1 within the window, with the release applied.
+  std::array<float, MAX_SPECTRUM_BINS> shown_{};
+  /// The spectrum's peak dot per column (or band), 0 to 1, and when it was last pushed up.
+  std::array<float, MAX_SPECTRUM_BINS> peak_dot_{};
+  std::array<uint32_t, MAX_SPECTRUM_BINS> peak_dot_ms_{};
+  std::array<float, MAX_LEDS> distance_table_{};
+  int32_t distance_size_{-1};
+  /// The music's colour over the last three quarters of a second, for the ripple.
+  struct Sample {
+    uint32_t ms{0};
+    Rgb color;
+  };
+  std::array<Sample, 48> history_{};
+  uint8_t history_head_{0};
+  /// A flash: when it started, how bright, and in what colour.
   struct Flash {
     uint32_t start_ms{0};
     float peak{0.0f};
-    uint16_t hue{0};
+    Rgb color;
     /// Brightness delay_ms after the start, fading with a 180 ms time constant.
     float at(uint32_t now, float delay_ms) const;
   };
   Flash flash_{};
   Flash previous_flash_{};
+  uint32_t last_beat_seen_{0};
+  uint32_t last_kick_seen_{0};
+  uint32_t last_onset_seen_{0};
 };
 
 }  // namespace esphome::sendspin_visualizer
