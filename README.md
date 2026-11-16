@@ -7,12 +7,23 @@ wired to it. The I2S pins are the ones the 2022 audio art boards used
 the devkit's header. The carrier isn't published; without it, wire the DAC straight to the devkit's pins, and
 give the LED and the WS2812 output their own MOSFET and 3.3 V to 5 V buffer.
 
-Two nodes are built, with the same firmware:
+Two nodes are built, on the same base firmware:
 
-| Node                   | ESP32                                                           | DAC                   |
-| ---------------------- | --------------------------------------------------------------- | --------------------- |
-| `sendspin-node-dfce28` | WROVER devkit, ESP32-D0WD rev 1.0, 8 MB PSRAM                   | PCM5102               |
-| `sendspin-node-206ad8` | WROVER-IE devkit, ESP32-D0WD-V3 rev 3.0, 8 MB flash, 8 MB PSRAM | CJMCU-1334 (UDA1334A) |
+| Node                   | ESP32                                                           | DAC                   | Extra                     |
+| ---------------------- | --------------------------------------------------------------- | --------------------- | ------------------------- |
+| `sendspin-node-dfce28` | WROVER devkit, ESP32-D0WD rev 1.0, 8 MB PSRAM                   | PCM5102               | [clock](#clock), [LED strip and 12 V light](#led-strip-and-12-v-light) |
+| `sendspin-node-206ad8` | WROVER-IE devkit, ESP32-D0WD-V3 rev 3.0, 8 MB flash, 8 MB PSRAM | CJMCU-1334 (UDA1334A) | [LED matrix](#led-matrix) |
+
+Each config is the base, `sendspin-node.yaml`, plus packages from [`packages/`](packages). A package's
+substitutions (pins, the number of LEDs, their colour order, names) can be set in the config that includes it.
+
+| Config                                                               | Adds to the base                                         | Runs on |
+| -------------------------------------------------------------------- | -------------------------------------------------------- | ------- |
+| [`sendspin-node.yaml`](sendspin-node.yaml)                           | nothing                                                  |         |
+| [`sendspin-node-clock.yaml`](sendspin-node-clock.yaml)               | `clock`                                                  |         |
+| [`sendspin-node-led-strip.yaml`](sendspin-node-led-strip.yaml)       | `led-strip`, with the 4×4 matrix's layout                | 206ad8  |
+| [`sendspin-node-clock-strip.yaml`](sendspin-node-clock-strip.yaml)   | `clock`, `led-strip` (30 LEDs) and `pwm-light`           | dfce28  |
+| [`sendspin-node-syslog.yaml`](sendspin-node-syslog.yaml)             | its log over UDP syslog ([Reading a node's log](#reading-a-nodes-log)) | for debugging |
 
 ## Wiring
 
@@ -67,10 +78,11 @@ What went wrong on the first build (2026-11-07):
 | Function              | GPIO           | On the HA Proto                     | In this firmware                     |
 | --------------------- | -------------- | ----------------------------------- | ------------------------------------ |
 | I2S to the DAC        | 27, 26, 25     | devkit header / test pads           | speaker, 48 kHz 16-bit stereo        |
-| PWM D                 | 33             | J8 bridged, MOSFET to HVCC          | `Red LED` light, lit while playing, PWM at 40 kHz |
+| PWM D                 | 33             | J8 bridged, MOSFET to HVCC          | `Red LED`, lit while playing, on 206ad8; the 12 V `Light` on dfce28; PWM at 40 kHz |
+| Status LED            | 32             | test pad                            | dfce28's yellow `Status LED`, lit while playing |
 | Button                | 0              | SW1 (also the devkit's BOOT)        | play/pause                           |
-| PWM C / WS2812 out    | 5              | J7 / J11 (both bridged now)         | `LED Strip` (a 4×4 matrix) on 206ad8 ([LED matrix](#led-matrix)); free on dfce28 |
-| I2C                   | SDA 21, SCL 22 | 3.3 V and 5 V headers, 4.7 kΩ pull-ups | free                              |
+| PWM C / WS2812 out    | 5              | J7 / J11 (both bridged now)         | `LED Strip`: a 4×4 matrix on 206ad8 ([LED matrix](#led-matrix)), 30 LEDs on dfce28 |
+| I2C                   | SDA 21, SCL 22 | 3.3 V and 5 V headers, 4.7 kΩ pull-ups | the clock on dfce28 ([Clock](#clock)); free on 206ad8 |
 | SPI                   | CLK 18, MOSI 23, MISO 19, CS 5 | H6 via the 74HCT125, J1–J4 | free                                 |
 | PWM A / PWM B         | 16 / 17        | J5 / J6                             | **unusable on a WROVER** (PSRAM)     |
 
@@ -84,8 +96,8 @@ Notes from the carrier's netlist:
   device's MISO fights the buffer. For an SD card, wire MISO straight to GPIO19 and leave J4 open, or use the
   GPIO test pads directly.
 - **GPIO5 feeds PWM C, the WS2812 output and SPI CS.** Bridge only one of J7, J11, J1.
-- Spare outputs: 2, 4, 13, 14, 15, 32. Avoid 6–11 (flash), 1/3 (USB serial), 12 (flash-voltage strap) and
-  34–39 (input only).
+- Spare outputs: 2, 4, 13, 14, 15, 32 (dfce28's status LED). Avoid 6–11 (flash), 1/3 (USB serial), 12
+  (flash-voltage strap) and 34–39 (input only).
 
 ## Flashing
 
@@ -99,6 +111,26 @@ Mac doesn't resolve the name) flashes it over Wi-Fi.
 There are no secrets in the config. Give it Wi-Fi with Improv Serial at
 [web.esphome.io](https://web.esphome.io) ("Connect to Wi-Fi"), or join its `sendspin-node-XXXXXX` hotspot (no
 password; the suffix is the end of its MAC address) and use the captive portal. Home Assistant then finds it and sets its API key when you adopt it.
+
+**USB.** Plug the devkit straight into the Mac. Through a USB 3.2 hub, dfce28's port showed up but carried no
+data: esptool got "No serial data received" even with the chip held in its bootloader. On the Mac's own port it
+connected and reset the chip at once. macOS has the drivers built in; no Silicon Labs or WCH download is needed,
+and installing one next to Apple's can make them fight over the chip. Checked on macOS 27.2:
+
+| USB chip                      | Found on                                  | USB ID      | macOS driver                    |
+| ----------------------------- | ----------------------------------------- | ----------- | ------------------------------- |
+| CP2102, CP2102N, CP2104       | ESP32-DevKitC and most WROVER devkits     | `10c4:ea60` | AppleUSBSLCOM                   |
+| CP2105                        | a few boards                              | `10c4:ea70` | AppleUSBSLCOM                   |
+| CH340, CH341                  | cheap clones                              | `1a86:7523` | AppleUSBCHCOM                   |
+| CH9102F                       | newer clones                              | `1a86:55d4` | AppleUSBCHCOM                   |
+| CH343P                        | some newer boards                         | `1a86:55d3` | not in AppleUSBCHCOM's list; may need WCH's driver |
+| FTDI FT232 and relatives      | older boards, USB-serial adapters         | `0403:6001` | AppleUSBFTDI                    |
+| the chip's own USB (S2/S3/C3/C6) | boards without a USB-serial chip       | `303a:1001` | AppleUSBCDC                     |
+
+A USB flash keeps the node's settings: ESPHome's image covers the first 1.4 MB (bootloader, partition table,
+boot slot and the first app slot), and the settings partition (Wi-Fi, Home Assistant's API key, the Sendspin
+pairing) is at 0x390000. Flashed that way on 2026-11-15, dfce28 rejoined Wi-Fi, Home Assistant and Music Assistant
+without being set up again.
 
 ## Music Assistant
 
@@ -121,88 +153,185 @@ AirPlay from a Mac, with track changes and grouping, for about 30 minutes withou
 ## LED matrix
 
 `sendspin-node-206ad8` drives a 4×4 WS2812 matrix: data from GPIO5 through a separate 3.3 V to 5 V level shifter,
-VCC on 5 V, and a 470 µF capacitor at the LED output. Its first LED, the one the data wire goes to, is the
-top-right one. (It drove a 34-LED strip before; with that strip's VCC on 3.3 V and the data wired straight to
-GPIO5 it stayed dark.) The carrier's WS2812 output (CN9, GPIO5 through J11 and its own 3.3 V to 5 V buffer) would do
-the level shifter's job. [`sendspin-node-led-strip.yaml`](sendspin-node-led-strip.yaml) is `sendspin-node.yaml`
-plus the matrix:
+VCC on 5 V, and a 470 µF capacitor at the LED output. Its first LED, the one the data reaches first, is bottom
+left; the chain snakes up row by row and ends top left. (It drove a 34-LED strip before; with that strip's VCC on
+3.3 V and the data wired straight to GPIO5 it stayed dark.) The carrier's WS2812 output (CN9, GPIO5 through J11
+and its own 3.3 V to 5 V buffer) would do the level shifter's job.
+[`sendspin-node-led-strip.yaml`](sendspin-node-led-strip.yaml) is `sendspin-node.yaml` plus
+[`packages/led-strip.yaml`](packages/led-strip.yaml) (the light and its effects) and the matrix's bands and layout.
+It needs ESPHome 2026.11 for the light's current limit; until that is released:
 
 ```bash
-esphome run sendspin-node-led-strip.yaml --device sendspin-node-206ad8.local
+uvx --from esphome==2026.11.0b4 esphome run sendspin-node-led-strip.yaml --device sendspin-node-206ad8.local
 ```
 
 Open J7, or PWM C's MOSFET switches with the data. The matrix is the `LED Strip` light in Home Assistant, with
-three effects that follow the music, a test pattern and a rainbow:
+four effects that follow the music, two tests and a rainbow:
 
-| Effect         | Shows                                                                                         |
-| -------------- | --------------------------------------------------------------------------------------------- |
-| Music Spectrum | four bars rising from the bottom row, bass on the left (red) to treble on the right (violet)  |
-| Music Level    | a level meter in rings from the centre, green to yellow to red, with a falling peak ring      |
-| Music Beat     | on each beat (or kick) a flash spreads from the centre to the corners, in the next colour     |
-| Matrix Test    | a dot that reads along each row, top row first, with the top-left LED kept dim red           |
+| Effect         | Shows                                                                                              |
+| -------------- | -------------------------------------------------------------------------------------------------- |
+| Music Spectrum | four bars from the bottom row, bass (red) on the left to treble (blue), with a falling peak dot     |
+| Music Ripple   | the music's colour (bass red, mids green, treble blue) appears in the middle and moves out          |
+| Music Energy   | red, green and blue reach out from the middle as far as the bass, mids and treble are loud          |
+| Music Beat     | a flash from the middle on each kick or onset, in the music's colour at that moment                 |
+| Matrix Test    | red, green, blue and white rows from the top; a dark dot reads along each row, top row first        |
+| Wiring Test    | the LEDs in data order: first red, second green, last blue, and a white dot stepping along the chain |
+
+**How the effects follow the music.** They follow the practice of WLED's sound-reactive effects and of
+scottlawsonbc's audio-reactive-led-strip (reviewed 2026-11-15; Ripple and Energy are the latter's Scroll and
+Energy). All bands share one gain: each is shown within a 24 dB window whose top follows the loudest band, rising
+at once and falling 2.5 dB a second, so the spectrum keeps its shape and a quiet band looks quiet. `band_tilt`
+adds a fixed amount to each band first (9, 3, 0 and 3 dB): Music Assistant's spectrum is A-weighted, which puts
+the bass far below the mids, and WLED evens its bands out the same way. Bands under −50 dB are gated off. Music
+Assistant already smooths each band on the way up (over about 65 ms); the node adds a 120 ms fall. The bands are
+60 Hz to 8 kHz on a log scale (60, 204, 693, 2355 and 8000 Hz): on 15 minutes of recorded 1940s big band, the
+spectrum below 85 Hz and above 11 kHz sat at Music Assistant's −60 dB floor nearly all the time. With these
+settings every column used its whole height on that recording. Music with more bass may want less tilt.
+
+Before 2026-11-15 the effects scaled each band to its own recent peak, which made a near-silent band look as busy
+as a loud one; Music Level's soft rings were too fine for 16 LEDs; Music Beat lit the whole grid in one hue; and
+the brightness cap (below) left the effects one brightness step.
 
 **Matrix layout.** The `matrix:` settings of `sendspin_visualizer` map the grid to the LED order: its size, the
 corner of the first LED (`first_pixel`), whether the second LED is beside it (`order: rows`) or above or below it
-(`columns`), and whether each row runs the other way from the one before (`serpentine`). The config assumes rows
-that all start at the right. Matrix Test shows whether that matches the wiring: the dim red LED should be top left
-and the dot should move left to right, row after row from the top. Without `matrix:` the effects draw along a
-strip instead. The four spectrum bands use a log scale, about 40, 180, 800 and 3600 Hz up to 16 kHz; the default
-mel scale would put three of the four above 900 Hz.
+(`columns`), and whether each row runs the other way from the one before (`serpentine`). Wiring Test shows the
+order the data takes through the LEDs, whatever the settings say; Matrix Test then shows whether the settings
+match: its dot should move left to right, row after row from the top. On 206ad8 (2026-11-16) Wiring Test showed
+the first LED bottom left, the second beside it, and the rows snaking up to the last LED top left:
+`first_pixel: bottom_left`, `order: rows`, `serpentine: true`. The config had assumed the first LED top right
+with every row starting at the right, and every effect came out shifted and reversed by row. Without `matrix:`
+the effects draw along a strip, from the middle outwards.
 
 **Colour order.** This matrix takes its colour bytes as blue, green, red (`channel_colors: BGR`). With the usual
-GRB, red showed as green and green as blue. Matrix Test shows red, green, blue and white rows from the top.
+GRB, red showed as green and green as blue.
 
-**White flashes in the effects (open).** Plain colours are steady, but the effects show bright white flashes. A
-plain colour is sent once; an effect sends a frame every 16 ms, so a rare bad frame shows up as a flash. Two
-firmware causes are ruled out: the effects first redrew on every pass of the main loop (hundreds of frames a
-second), and ESPHome's driver refilled its RMT memory from an interrupt in the middle of each frame. Both are fixed
-(`update_interval: 16ms`, `rmt_symbols: 512`), and the flashes stayed. They came less often with quieter music, and
-they depend on the effect: Music Spectrum flashes, Music Level hardly, Music Beat (mostly dark between flashes) not
-at all. That looked like the ground wiring, but ESPHome's Rainbow is steady while it lights every LED and redraws
-on every pass of the loop, so the wiring and the driver cope with busy frames; the cause is more likely in what the
-effects write. Every 10 seconds the log now reports the frames drawn, the brightest byte written and the frames
-with a pixel in all three colours (white). Not yet read with Music Spectrum running.
+**White flashes in the effects (open).** Plain colours were steady, but the old effects showed bright white
+flashes, Music Spectrum most. Redrawing at most every 16 ms and `rmt_symbols: 512` didn't stop them; ESPHome's
+Rainbow, which redraws as often, was steady. Every 10 seconds the log reports the frames drawn, the brightest
+byte written and the frames with a pixel in all three colours (white).
 
 The music data comes from Music Assistant, not from the node: Sendspin's visualizer role. Music Assistant analyses
-the audio it streams and sends loudness, a spectrum and onsets (transients) about 30 times a second, and beats
-once its audio analysis has the track, each stamped with the time it plays. The node shows each value at that
-time, so the LEDs stay in step with the speakers and with the other players in a group.
+the audio it streams and sends loudness, a spectrum and onsets (an A-weighted energy jump of 1.6 times its
+average) about 30 times a second, and beats once its audio analysis has the track, each stamped with the time it
+plays. The node shows each value at that time, so the LEDs stay in step with the speakers and with the other
+players in a group.
 
 **Beats need Smart Fades.** Music Assistant sends beats only when its Smart Fades audio-analysis provider is
 installed (Settings → Providers; it isn't built in) and has analysed the track, which takes it 5 to 10 seconds
-with a neural beat tracker. Without it the stream has no beats. Music Beat then flashes on kicks instead: the
-lowest spectrum band (40 to 180 Hz) jumping 4 dB above its average of the last 0.4 s, at most every 250 ms. It
-first flashed on every onset, hi-hats and voices included, and didn't follow the beat. Each effect scales to the music's recent peak (each band to its own for the
-spectrum), so it fills the matrix at any volume; the node's volume doesn't change it.
+with a neural beat tracker. Without it Music Beat flashes on kicks, the lowest band jumping 4 dB above its average
+of the last 0.4 s (at most every 250 ms), and on Music Assistant's onsets, brighter the stronger they are; at most
+one flash every 100 ms.
 
 [`components/sendspin_visualizer`](components/sendspin_visualizer) receives the data and draws the effects.
-ESPHome 2026.10.2 can ask for the visualizer role but never adds it to the Sendspin client; the open pull request
-[esphome/esphome#19276](https://github.com/esphome/esphome/pull/19276) does. Until that is in a release, the
-component reaches into the hub to add the role itself (see the top of `sendspin_visualizer.cpp`); after it, the
-component should call the hub's `set_visualizer()` instead.
+ESPHome (2026.10.2 and 2026.11.0b4) can ask for the visualizer role but never adds it to the Sendspin client; the
+open pull request [esphome/esphome#19276](https://github.com/esphome/esphome/pull/19276) does. Until that is in a
+release, the component reaches into the hub to add the role itself (see the top of `sendspin_visualizer.cpp`);
+after it, the component should call the hub's `set_visualizer()` instead.
 
-**Brightness limit.** `Strip Brightness Limit` (a setting on the device in Home Assistant, 25% by default) caps
-the LEDs, effects included: at 100% they show the limit's brightness. ESPHome applies its gamma (2.8) after the
-cap, so the current falls much faster than the number: 16 LEDs at full white draw about 1 A uncapped, 0.14 A at
-50% and 20 mA at 25%; one colour alone draws a third of that.
+**Current limit.** `power_estimation: max_current_ma: 80` on the light scales down any frame that would draw more
+than 80 mA (20 mA per colour per LED at full, 1 mA per LED idle), after gamma, as WLED's brightness limiter does;
+the brightness set in Home Assistant still applies before gamma, as for any light. It replaces `Strip Brightness
+Limit`, a cap in `color_correct` that ESPHome applied *before* its gamma (2.8): at 25% with the light at 58%, the
+brightest byte the LEDs got was 1 of 255 (the log said so), so the effects showed one brightness step.
+
+**The bare matrix is too bright to look at.** With the current limit in place the effects were "super bright" and
+were only comfortable with the light below 30%, where the log showed the brightest byte at 4 of 255. At that
+level each colour has only four steps above off, so the effects' fades and part-lit LEDs collapse to the same few
+values; no setting adds steps. The usual fix is a diffuser (frosted acrylic, or paper a few millimetres above the
+LEDs), which spreads each LED so that a much higher brightness is comfortable and the effects get their
+gradations back.
 
 **206ad8 hung when the LEDs drew more than a little.** With the 34-LED strip at full brightness (red, then with a
 50% cap: about 0.1 A from the 5 V) the board hung several times on 2026-11-08: its log stopped, with no reboot,
 and only a power cycle brought it back. Red at 34% brightness, a few mA, ran steadily, and so did full red and
-full white with the 25% limit, three minutes each. LEDs should draw 0.1 A without trouble, so 206ad8's 5 V supply
-or its wiring is weak, which may also be the cause of its stutters ([below](#open-206ad8-stutters), item 4). The
-470 µF capacitor went in afterwards; whether the board now takes a higher limit is not tested yet. Still to
-check: the 5 V at the board with the LEDs lit, and the LEDs' 5 V and ground wired straight to the supply rather
-than through the devkit.
+full white with the 25% cap (about 20 mA), three minutes each. LEDs should draw 0.1 A without trouble, so 206ad8's
+5 V supply or its wiring is weak, which may also be the cause of its stutters
+([below](#open-206ad8-stutters), item 4). The 470 µF capacitor went in afterwards; the 80 mA limit stays below the
+current it hung at. Still to check: the 5 V at the board with the LEDs lit, and the LEDs' 5 V and ground wired
+straight to the supply rather than through the devkit. It also hung once on 2026-11-15, after 4 minutes of a debug
+build logging 30 lines a second, with the LEDs at a few mA.
 
 The WS2812's own PWM runs at a fixed rate in the audio band (about 0.4 to 2 kHz, depending on the version), and
 can't be moved like the red LED's. If the LEDs are heard in the speakers, the same fixes apply: their own 5 V
 supply, or at least their own ground wire back to the supply, and the capacitor at the LEDs.
 
-Tested 2026-11-08 with Music Assistant 2.11.0b8 (aiosendspin 10.2.2), on the 34-LED strip, playing a podcast: the
-stream started with loudness, onsets and a 34-band spectrum at 30 frames a second, and no beats, as expected for
-speech. Memory during playback: 134 KB internal free, 1.8 MB PSRAM free. On the matrix: plain colours and brightness work,
-the effects flash (above), and the layout is not yet checked with Matrix Test. Beats on music not yet seen.
+## Clock
+
+`sendspin-node-dfce28` has a 4-digit clock on the carrier's I2C header: a 0.56" 7-segment display with a colon,
+on an HT16K33 board marked MRA213, at I2C address 0x70. [`packages/clock.yaml`](packages/clock.yaml) has the clock;
+[`sendspin-node-clock.yaml`](sendspin-node-clock.yaml) is `sendspin-node.yaml` plus the clock, and dfce28 has run
+[`sendspin-node-clock-strip.yaml`](sendspin-node-clock-strip.yaml), with the LED strip and the 12 V light too, since
+2026-11-16 ([LED strip and 12 V light](#led-strip-and-12-v-light)):
+
+```bash
+uvx --from esphome==2026.11.0b4 esphome run sendspin-node-clock-strip.yaml --device sendspin-node-dfce28.local
+```
+
+**It needs ESPHome 2026.11.0**, the first version with the `ht16k33_char` display platform. On 2026.10.2 the
+config stops with "Your ESPHome version is too old". The platform can't be borrowed as an external component
+either: its code calls `status_comm_result` and `assign_bits`, which 2026.10.2's core doesn't have. 2026.11.0 was
+at its fourth beta on 2026-11-12; `uvx` runs that beta for this one build and leaves the installed ESPHome as it
+is. Once 2026.11.0 is released and installed, plain `esphome run` does.
+
+The display shows the time as HH:MM, 24-hour, and `--:--` until the node has the time. The time comes from Home
+Assistant, in the time zone of the machine that built the firmware. `Clock Brightness` (a setting on the device in
+Home Assistant, 0 to 15, 8 by default) is the HT16K33's dimming step; 0 is the dimmest and still lit.
+
+| MRA213 hole | To             | Why                                                              |
+| ----------- | -------------- | ---------------------------------------------------------------- |
+| SDA         | GPIO21         | I2C data                                                         |
+| SCL         | GPIO22         | I2C clock                                                        |
+| 3V          | 3.3 V, not 5 V | powers the chip and the LEDs; Adafruit's board runs from 3 V too |
+| GND         | GND            |                                                                  |
+
+**Finding the four holes.** The board is a clone of Adafruit's 7-segment FeatherWing and has no pin names on the
+chip side. Its two rows of holes are a Feather's: 12 along one edge, 16 along the other. With the chip facing you
+and "MRA213" upright, the 12-hole row is at the top. SDA and SCL are that row's first and second holes from the
+left; 3V and GND are the second and the fourth holes from the right of the 16-hole row. These positions come
+from the Feather's pin layout, not from a label, so check them with a continuity tester against the HT16K33's
+pins before the first power-up. Pin 1 is beside the dot, bottom left; the pins count along the bottom and back
+along the top, so pin 28 is top left. GND is pin 1, SCL pin 26, SDA pin 27 and 3V pin 28.
+
+The A0, A1 and A2 solder pads are open, which gives address 0x70; a bridged pad adds 1, 2 or 4
+(`clock_address` in the config).
+
+Flashed to dfce28 over USB on 2026-11-15, built with 2026.11.0b4. The boot log's I2C scan found 0x70, the
+display driver set up without failing, the time came from Home Assistant ("Synchronized time"), and the
+once-a-second writes raised no warning, so the chip takes every command. Home Assistant and Music Assistant
+reconnected as before. The display shows the time.
+
+## LED strip and 12 V light
+
+Rewired on 2026-11-16, `sendspin-node-dfce28` has a 30-LED WS2812 strip with its data on GPIO5, a 12 V light on
+PWM D (GPIO33, terminal U6, its positive side on HVCC), and its yellow status LED on GPIO32 instead of PWM D.
+[`sendspin-node-clock-strip.yaml`](sendspin-node-clock-strip.yaml) is its config: the base, the clock,
+[`packages/led-strip.yaml`](packages/led-strip.yaml) and [`packages/pwm-light.yaml`](packages/pwm-light.yaml).
+
+**The strip** is the `LED Strip` light, with the same effects as 206ad8's matrix ([LED matrix](#led-matrix)), drawn
+along the strip: Ripple, Energy and Beat from the middle outwards, and Music Spectrum as six blocks of five LEDs,
+bass (red) at the first LED to treble (blue) at the last, each as bright as its band is loud. The six bands are
+100 Hz to 8 kHz on a log scale (100, 208, 431, 894, 1857, 3854 and 8000 Hz), with `band_tilt` 11, 3, 0, 1, 5 and
+11 dB. Both came from replaying the 15-minute recording 206ad8's settings came from: with ten bands, or with six
+from 60 Hz, the lowest band sat under the −50 dB gate about half the time and stayed dark; these six were each dark
+in at most a quarter of the frames. The colour order is taken to be the usual GRB; Wiring Test checks it (first
+LED red, second green, last blue), and `strip_channel_colors` changes it. The current limit is 80 mA, as on 206ad8.
+
+A 30-LED frame doesn't fit in the ESP32's RMT memory (512 symbols, 21 LEDs), so the driver sends it half the memory
+at a time, refilling each half from an interrupt; the interrupt has 320 µs for each refill. If the strip shows
+random wrong colours or flicker, a late refill is the first thing to suspect.
+
+**The light** is `Light`, a plain dimmable light, not tied to the music, back as it was after a restart (off the
+first time). Its PWM runs at 40 kHz, above hearing, like the status LED's: ledc channels share a timer in pairs, and
+these two share one, so they must run at the same frequency (or `channel:` parts them). PWM D's MOSFET is an
+AO3402 with a 100 Ω gate resistor, driven from 3.3 V, on a 0.5 mm drain trace: comfortable up to about 1.5 A,
+and the light draws less than that.
+
+**The status LED** is `Status LED` on dfce28 (`status_led_pin` and `status_led_name` in the base; 206ad8 keeps
+`Red LED` on PWM D). GPIO32 drives it directly; it should light for 300 ms at boot and while playing.
+
+Flashed over Wi-Fi on 2026-11-16 (config hash 909df639). Home Assistant shows `Light`, `Status LED` and `LED Strip`
+with its seven effects. Tried on the node that night, the strip, the light and the status LED all worked as
+expected. Not reported yet: whether the light's switching is heard in the speakers while it is dimmed.
 
 ## Open: 206ad8 stutters
 
