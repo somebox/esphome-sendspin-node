@@ -8,6 +8,7 @@
 #include "esphome/components/sendspin/sendspin_hub.h"
 #include "esphome/core/color.h"
 #include "esphome/core/component.h"
+#include "esphome/core/version.h"
 
 #include <sendspin/visualizer_role.h>
 
@@ -15,6 +16,15 @@
 #include <atomic>
 #include <cstdint>
 #include <vector>
+
+// ESPHome 2026.12 has SendspinHub::set_visualizer() (esphome/esphome#19276) and sendspin-cpp 0.10, whose
+// listener takes the spectrum as a span and the stream start as flags. On 2026.11 the component adds the
+// role to the hub's client itself, from setup(), and overrides the callbacks sendspin-cpp 0.9 has. Remove
+// this macro and every #else it guards once no node is built with 2026.11.
+#if ESPHOME_VERSION_CODE >= VERSION_CODE(2026, 12, 0)
+#define SENDSPIN_VISUALIZER_HUB_ROLE
+#include <span>
+#endif
 
 namespace esphome::sendspin_visualizer {
 
@@ -25,8 +35,8 @@ static constexpr uint16_t MAX_LEDS = 256;
 
 /// Receives Sendspin visualizer data and draws it on an addressable light.
 ///
-/// THREAD CONTEXT: the library calls the data callbacks (on_loudness, on_beat, on_spectrum,
-/// on_peak) on its drain thread, display_offset ahead of each value's playback time; they only
+/// THREAD CONTEXT: the library calls the data callbacks (on_loudness, on_beat, on_peak and the
+/// spectrum's) on its drain thread, display_offset ahead of each value's playback time; they only
 /// store atomics. Stream start/end/clear, the getters and the render functions run on the main
 /// loop.
 ///
@@ -52,6 +62,9 @@ class SendspinVisualizer : public sendspin_::SendspinChild, public sendspin::Vis
   void set_matrix(uint8_t width, uint8_t height, bool flip_x, bool flip_y, bool columns, bool serpentine);
   void set_display_offset_ms(int32_t ms) { this->config_.display_offset_ms = ms; }
   void set_buffer_capacity(size_t bytes) { this->config_.support.buffer_capacity = bytes; }
+  /// Completes the role's config and, on ESPHome 2026.12, hands it and this listener to the hub.
+  /// Called from codegen after the setters: the hub registers the role in its setup().
+  void register_role();
 
   /// True between the server's visualizer stream start and its end.
   bool is_streaming() const { return this->streaming_; }
@@ -68,7 +81,7 @@ class SendspinVisualizer : public sendspin_::SendspinChild, public sendspin::Vis
   uint32_t ms_since_onset() const { return elapsed_ms_(this->onset_ms_.load(std::memory_order_relaxed)); }
   float onset_strength() const { return this->onset_strength_.load(std::memory_order_relaxed) / 255.0f; }
   /// Spectrum bands, low to high frequency, as the server sends them.
-  uint8_t spectrum_size() const { return this->spectrum_size_; }
+  uint8_t spectrum_size() const { return this->spectrum_size_.load(std::memory_order_relaxed); }
   float spectrum(uint8_t band) const;
 
   /// A bar per band, bass red on the left to treble blue, with a peak dot that falls a row every
@@ -94,10 +107,19 @@ class SendspinVisualizer : public sendspin_::SendspinChild, public sendspin::Vis
   // VisualizerRoleListener, drain thread
   void on_loudness(int64_t client_timestamp, uint16_t loudness) override;
   void on_beat(int64_t client_timestamp, bool downbeat) override;
-  void on_spectrum(int64_t client_timestamp, const std::vector<uint16_t> &bins) override;
   void on_peak(int64_t client_timestamp, uint8_t strength) override;
+#ifdef SENDSPIN_VISUALIZER_HUB_ROLE
+  void on_spectrum_bins(int64_t client_timestamp, std::span<const uint16_t> bins,
+                        const sendspin::VisualizerSpectrumConfig &config) override;
+#else
+  void on_spectrum(int64_t client_timestamp, const std::vector<uint16_t> &bins) override;
+#endif
   // VisualizerRoleListener, main loop
+#ifdef SENDSPIN_VISUALIZER_HUB_ROLE
+  void on_visualizer_stream_started(const sendspin::VisualizerStream &stream) override;
+#else
   void on_visualizer_stream_start(const sendspin::ServerVisualizerStreamObject &stream) override;
+#endif
   void on_visualizer_stream_end() override;
   void on_visualizer_stream_clear() override;
 
@@ -108,6 +130,23 @@ class SendspinVisualizer : public sendspin_::SendspinChild, public sendspin::Vis
     float g{0.0f};
     float b{0.0f};
   };
+
+  /// What a stream start says, in a form both versions of the library's callback can fill.
+  struct StreamStart {
+    bool loudness{false};
+    bool beat{false};
+    bool f_peak{false};
+    bool spectrum{false};
+    bool peak{false};
+    bool downbeats{false};
+    uint16_t rate_max{0};
+    /// Bands the spectrum starts with; each spectrum frame then says how many it has.
+    uint8_t spectrum_bins{0};
+  };
+  /// Main loop: takes a stream start (a new stream, or a change to the running one).
+  void stream_started_(const StreamStart &start);
+  /// Drain thread: keeps a spectrum frame's bands and looks for a kick in the lowest.
+  void store_spectrum_(int64_t client_timestamp, const uint16_t *bins, size_t count);
 
   /// Milliseconds since a stored millis() stamp; UINT32_MAX when nothing has been stored.
   static uint32_t elapsed_ms_(uint32_t stamp);
@@ -140,7 +179,6 @@ class SendspinVisualizer : public sendspin_::SendspinChild, public sendspin::Vis
   sendspin::VisualizerRoleConfig config_{};
   bool streaming_{false};
   bool has_beats_{false};
-  uint8_t spectrum_size_{0};
   // Grid layout; a width of 0 means a strip.
   uint8_t matrix_width_{0};
   uint8_t matrix_height_{0};
@@ -151,6 +189,9 @@ class SendspinVisualizer : public sendspin_::SendspinChild, public sendspin::Vis
   std::array<float, MAX_SPECTRUM_BINS> tilt_db_{};
 
   // Written on the drain thread, read on the main loop.
+  /// Bands in the spectrum: set at a stream start, then by each frame (the server may send fewer
+  /// than asked for, and may change the number in a running stream).
+  std::atomic<uint8_t> spectrum_size_{0};
   std::atomic<uint16_t> loudness_{0};
   std::atomic<uint32_t> beat_ms_{0};
   std::atomic<bool> downbeat_{false};

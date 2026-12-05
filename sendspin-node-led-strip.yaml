@@ -1,10 +1,9 @@
 # sendspin-node.yaml plus a 4x4 WS2812 matrix that follows the music
 # (packages/led-strip.yaml has the effects). This is 206ad8's config.
 #
-# Needs ESPHome 2026.11 for the light's current limit (power_estimation). Until
-# it is released:
+# Needs ESPHome 2026.11 for the light's current limit (power_estimation).
 #
-#   uvx --from esphome==2026.11.0b4 esphome run sendspin-node-led-strip.yaml --device sendspin-node-XXXXXX.local
+#   esphome run sendspin-node-led-strip.yaml --device sendspin-node-XXXXXX.local
 
 substitutions:
   matrix_width: "4"

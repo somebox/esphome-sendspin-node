@@ -2,12 +2,15 @@
 
 Music Assistant analyses the audio it streams and sends loudness, a spectrum,
 onsets and (once its audio analysis has the track) beats, each stamped with its
-playback time. ESPHome (2026.10.2, 2026.11.0b4) can ask for the visualizer
-role but never adds it to the Sendspin client; esphome/esphome#19276 does.
-Until that is released, this component adds the role itself, keeps the latest
-values, and draws effects on an addressable light: render_spectrum,
-render_ripple, render_energy, render_beat, render_matrix_test and
-render_wiring_test.
+playback time. This component takes the role, keeps the latest values, and
+draws effects on an addressable light: render_spectrum, render_ripple,
+render_energy, render_beat, render_matrix_test and render_wiring_test.
+
+On ESPHome 2026.12 the hub registers the role (SendspinHub::set_visualizer(),
+esphome/esphome#19276). 2026.11 can ask for the role but never adds it to the
+Sendspin client, so there the component adds it itself. The C++ picks the path
+from the ESPHome version (SENDSPIN_VISUALIZER_HUB_ROLE in
+sendspin_visualizer.h).
 
     sendspin_visualizer:
       id: music
@@ -204,3 +207,6 @@ async def to_code(config: ConfigType) -> None:
                 matrix[CONF_SERPENTINE],
             )
         )
+    # After every setter: on ESPHome 2026.12 this hands the config to the hub,
+    # which registers the role in its setup().
+    cg.add(var.register_role())

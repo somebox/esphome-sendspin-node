@@ -18,37 +18,22 @@ static const char *const TAG = "sendspin_visualizer";
 
 namespace {
 
-// ESPHome's hub (2026.10.2 and 2026.11.0b4) keeps its SendspinClient protected and never adds the
-// visualizer role.
+#ifndef SENDSPIN_VISUALIZER_HUB_ROLE
+// ESPHome 2026.11's hub keeps its SendspinClient protected and never adds the visualizer role
+// (2026.12 does: SendspinHub::set_visualizer(), esphome/esphome#19276).
 // An explicit template instantiation may name a protected member, so this reaches the hub's
-// client_ without changing the hub. Replace it with SendspinHub::set_visualizer() once
-// esphome/esphome#19276 is in a release.
+// client_ without changing the hub.
 using ClientMember = std::unique_ptr<sendspin::SendspinClient> sendspin_::SendspinHub::*;
 ClientMember hub_client_member();
 template<ClientMember M> struct HubClientAccess {
   friend ClientMember hub_client_member() { return M; }
 };
 template struct HubClientAccess<&sendspin_::SendspinHub::client_>;
+#endif
 
 constexpr float U16_SCALE = 1.0f / 65535.0f;
 // One dB on the 0-1 scale (60 dB across it).
 constexpr float DB = 1.0f / 60.0f;
-
-const char *type_name(sendspin::VisualizerDataType type) {
-  switch (type) {
-    case sendspin::VisualizerDataType::BEAT:
-      return "beat";
-    case sendspin::VisualizerDataType::LOUDNESS:
-      return "loudness";
-    case sendspin::VisualizerDataType::F_PEAK:
-      return "f_peak";
-    case sendspin::VisualizerDataType::SPECTRUM:
-      return "spectrum";
-    case sendspin::VisualizerDataType::PEAK:
-      return "peak";
-  }
-  return "?";
-}
 
 Color hsv(int hue, float value) {
   float r, g, b;
@@ -78,23 +63,31 @@ void SendspinVisualizer::set_band_tilt(const std::vector<float> &tilt_db) {
   }
 }
 
-// THREAD CONTEXT: Main loop, after the hub's setup() made the client and before its loop() starts it
-void SendspinVisualizer::setup() {
-  auto &client = this->parent_->*hub_client_member();
-  if (client == nullptr || client->is_started()) {
-    ESP_LOGE(TAG, "The Sendspin client is missing or already started; the visualizer role must be added first");
-    this->mark_failed();
-    return;
-  }
-
+// THREAD CONTEXT: Main loop, from codegen: after the setters and before any component's setup()
+void SendspinVisualizer::register_role() {
   auto &types = this->config_.stream.types;
   types = {sendspin::VisualizerDataType::LOUDNESS, sendspin::VisualizerDataType::BEAT,
            sendspin::VisualizerDataType::PEAK};
   if (this->config_.stream.spectrum.has_value()) {
     types.push_back(sendspin::VisualizerDataType::SPECTRUM);
   }
+#ifdef SENDSPIN_VISUALIZER_HUB_ROLE
+  // The hub keeps both pointers and adds the role to its client in its own setup().
+  this->parent_->set_visualizer(this, &this->config_);
+#endif
+}
 
+// THREAD CONTEXT: Main loop, after the hub's setup() made the client and before its loop() starts it
+void SendspinVisualizer::setup() {
+#ifndef SENDSPIN_VISUALIZER_HUB_ROLE
+  auto &client = this->parent_->*hub_client_member();
+  if (client == nullptr || client->is_started()) {
+    ESP_LOGE(TAG, "The Sendspin client is missing or already started; the visualizer role must be added first");
+    this->mark_failed();
+    return;
+  }
   client->add_visualizer(this->config_).set_listener(this);
+#endif
   this->set_interval("stats", 10000, [this]() { this->log_stats_(); });
 }
 
@@ -144,18 +137,32 @@ void SendspinVisualizer::on_beat(int64_t /*client_timestamp*/, bool downbeat) {
 }
 
 // THREAD CONTEXT: drain thread
+#ifdef SENDSPIN_VISUALIZER_HUB_ROLE
+void SendspinVisualizer::on_spectrum_bins(int64_t client_timestamp, std::span<const uint16_t> bins,
+                                          const sendspin::VisualizerSpectrumConfig & /*config*/) {
+  this->store_spectrum_(client_timestamp, bins.data(), bins.size());
+}
+#else
 void SendspinVisualizer::on_spectrum(int64_t client_timestamp, const std::vector<uint16_t> &bins) {
-  const size_t n = std::min<size_t>(bins.size(), MAX_SPECTRUM_BINS);
+  this->store_spectrum_(client_timestamp, bins.data(), bins.size());
+}
+#endif
+
+// THREAD CONTEXT: drain thread
+void SendspinVisualizer::store_spectrum_(int64_t client_timestamp, const uint16_t *bins, size_t count) {
+  const size_t n = std::min<size_t>(count, MAX_SPECTRUM_BINS);
   for (size_t i = 0; i < n; i++) {
     this->spectrum_[i].store(bins[i], std::memory_order_relaxed);
   }
+  // A frame has as many bands as its stream has now, which a stream start doesn't always say.
+  this->spectrum_size_.store(n, std::memory_order_relaxed);
   this->spectrum_count_.fetch_add(1, std::memory_order_relaxed);
   if (n > 0) {
     this->detect_kick_(client_timestamp, bins[0] * U16_SCALE);
   }
 }
 
-// THREAD CONTEXT: drain thread (from on_spectrum)
+// THREAD CONTEXT: drain thread (from store_spectrum_)
 void SendspinVisualizer::detect_kick_(int64_t client_timestamp, float bass) {
   // A kick is the lowest band jumping 4 dB above its average of the last 0.4 s, at least 250 ms
   // after the last one (up to 240 a minute), and above -50 dB so silence doesn't trigger it. The
@@ -181,23 +188,62 @@ void SendspinVisualizer::on_peak(int64_t /*client_timestamp*/, uint8_t strength)
 }
 
 // THREAD CONTEXT: main loop
+#ifdef SENDSPIN_VISUALIZER_HUB_ROLE
+void SendspinVisualizer::on_visualizer_stream_started(const sendspin::VisualizerStream &stream) {
+  // The start names the types only. The spectrum starts with the bands asked for; its frames say
+  // how many the server sends.
+  const auto &asked = this->config_.stream.spectrum;
+  this->stream_started_(StreamStart{
+      .loudness = stream.loudness,
+      .beat = stream.beat,
+      .f_peak = stream.f_peak,
+      .spectrum = stream.spectrum,
+      .peak = stream.peak,
+      .downbeats = stream.tracks_downbeats,
+      .rate_max = stream.rate_max,
+      .spectrum_bins = stream.spectrum && asked.has_value() ? asked->n_disp_bins : uint8_t{0},
+  });
+}
+#else
 void SendspinVisualizer::on_visualizer_stream_start(const sendspin::ServerVisualizerStreamObject &stream) {
-  std::string types;
-  this->has_beats_ = false;
+  StreamStart start{
+      .downbeats = stream.tracks_downbeats,
+      .rate_max = stream.rate_max,
+      .spectrum_bins = stream.spectrum.has_value() ? stream.spectrum->n_disp_bins : uint8_t{0},
+  };
   for (auto type : stream.types) {
-    if (!types.empty()) {
-      types += ", ";
-    }
-    types += type_name(type);
-    if (type == sendspin::VisualizerDataType::BEAT) {
-      this->has_beats_ = true;
+    switch (type) {
+      case sendspin::VisualizerDataType::LOUDNESS:
+        start.loudness = true;
+        break;
+      case sendspin::VisualizerDataType::BEAT:
+        start.beat = true;
+        break;
+      case sendspin::VisualizerDataType::F_PEAK:
+        start.f_peak = true;
+        break;
+      case sendspin::VisualizerDataType::SPECTRUM:
+        start.spectrum = true;
+        break;
+      case sendspin::VisualizerDataType::PEAK:
+        start.peak = true;
+        break;
     }
   }
-  this->spectrum_size_ =
-      stream.spectrum.has_value() ? std::min<uint8_t>(stream.spectrum->n_disp_bins, MAX_SPECTRUM_BINS) : 0;
+  this->stream_started_(start);
+}
+#endif
+
+// THREAD CONTEXT: main loop
+void SendspinVisualizer::stream_started_(const StreamStart &start) {
+  const uint8_t bands = start.spectrum ? std::min<uint8_t>(start.spectrum_bins, MAX_SPECTRUM_BINS) : 0;
+  this->has_beats_ = start.beat;
+  this->spectrum_size_.store(bands, std::memory_order_relaxed);
   this->streaming_ = true;
-  ESP_LOGI(TAG, "Stream started: %s; %u frames/s, %u spectrum bands, downbeats %s", types.c_str(), stream.rate_max,
-           this->spectrum_size_, YESNO(stream.tracks_downbeats));
+  ESP_LOGI(TAG, "Stream started:%s%s%s%s%s; %u frames/s, %u spectrum bands, downbeats %s",
+           start.loudness ? " loudness" : "", start.beat ? " beat" : "", start.f_peak ? " f_peak" : "",
+           start.spectrum ? " spectrum" : "", start.peak ? " peak" : "", start.rate_max, bands,
+           YESNO(start.downbeats));
 }
 
 // THREAD CONTEXT: main loop
@@ -271,14 +317,14 @@ uint32_t SendspinVisualizer::beat_stamp_() const {
   if (this->has_beats_) {
     return this->beat_ms_.load(std::memory_order_relaxed);
   }
-  if (this->spectrum_size_ > 0) {
+  if (this->spectrum_size() > 0) {
     return this->kick_ms_.load(std::memory_order_relaxed);
   }
   return this->onset_ms_.load(std::memory_order_relaxed);
 }
 
 float SendspinVisualizer::spectrum(uint8_t band) const {
-  if (band >= this->spectrum_size_) {
+  if (band >= this->spectrum_size()) {
     return 0.0f;
   }
   return this->spectrum_[band].load(std::memory_order_relaxed) * U16_SCALE;
@@ -371,7 +417,7 @@ void SendspinVisualizer::update_levels_(float dt) {
   constexpr float GATE_DB = -50.0f;
   constexpr float GATED = -1000.0f;
   constexpr float RELEASE_S = 0.12f;
-  const uint8_t bands = this->streaming_ ? this->spectrum_size_ : 0;
+  const uint8_t bands = this->streaming_ ? this->spectrum_size() : 0;
   std::array<float, MAX_SPECTRUM_BINS> tilted{};
   float loudest = MIN_CEILING_DB;
   for (uint8_t b = 0; b < bands; b++) {
@@ -389,7 +435,7 @@ void SendspinVisualizer::update_levels_(float dt) {
 }
 
 SendspinVisualizer::Rgb SendspinVisualizer::band_groups_() const {
-  const uint8_t n = this->streaming_ ? this->spectrum_size_ : 0;
+  const uint8_t n = this->streaming_ ? this->spectrum_size() : 0;
   if (n == 0) {
     // No spectrum: the loudness in the same 24 dB window below -26 dB, on all three.
     const float v = this->streaming_ ? clamp((this->loudness() - 10.0f * DB) / (24.0f * DB), 0.0f, 1.0f) : 0.0f;
@@ -450,7 +496,7 @@ int band_hue(int32_t index, int32_t count) { return count > 1 ? 220 * index / (c
 void SendspinVisualizer::render_spectrum(light::AddressableLight &it) {
   const float dt = this->frame_seconds_();
   this->update_levels_(dt);
-  const uint8_t bands = this->streaming_ ? this->spectrum_size_ : 0;
+  const uint8_t bands = this->streaming_ ? this->spectrum_size() : 0;
   const int32_t size = it.size();
   it.all() = Color::BLACK;
 
@@ -569,7 +615,7 @@ void SendspinVisualizer::update_beat_(const Rgb &groups) {
     }
   }
   const uint32_t kick = this->kick_ms_.load(std::memory_order_relaxed);
-  if (this->spectrum_size_ > 0 && kick != 0 && kick != this->last_kick_seen_) {
+  if (this->spectrum_size() > 0 && kick != 0 && kick != this->last_kick_seen_) {
     this->last_kick_seen_ = kick;
     peak = std::max(peak, this->has_beats_ ? 0.6f : 1.0f);
   }

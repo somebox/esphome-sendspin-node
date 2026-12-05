@@ -159,10 +159,10 @@ left; the chain snakes up row by row and ends top left. (It drove a 34-LED strip
 and its own 3.3 V to 5 V buffer) would do the level shifter's job.
 [`sendspin-node-led-strip.yaml`](sendspin-node-led-strip.yaml) is `sendspin-node.yaml` plus
 [`packages/led-strip.yaml`](packages/led-strip.yaml) (the light and its effects) and the matrix's bands and layout.
-It needs ESPHome 2026.11 for the light's current limit; until that is released:
+It needs ESPHome 2026.11 for the light's current limit:
 
 ```bash
-uvx --from esphome==2026.11.0b4 esphome run sendspin-node-led-strip.yaml --device sendspin-node-206ad8.local
+esphome run sendspin-node-led-strip.yaml --device sendspin-node-206ad8.local
 ```
 
 Open J7, or PWM C's MOSFET switches with the data. The matrix is the `LED Strip` light in Home Assistant, with
@@ -223,10 +223,18 @@ of the last 0.4 s (at most every 250 ms), and on Music Assistant's onsets, brigh
 one flash every 100 ms.
 
 [`components/sendspin_visualizer`](components/sendspin_visualizer) receives the data and draws the effects.
-ESPHome (2026.10.2 and 2026.11.0b4) can ask for the visualizer role but never adds it to the Sendspin client; the
-open pull request [esphome/esphome#19276](https://github.com/esphome/esphome/pull/19276) does. Until that is in a
-release, the component reaches into the hub to add the role itself (see the top of `sendspin_visualizer.cpp`);
-after it, the component should call the hub's `set_visualizer()` instead.
+ESPHome 2026.11 can ask for the visualizer role but never adds it to the Sendspin client, so there the component
+reaches into the hub to add the role itself (see the top of `sendspin_visualizer.cpp`). From 2026.12 the hub
+registers the role ([esphome/esphome#19276](https://github.com/esphome/esphome/pull/19276), merged 2026-11-23), and
+the component hands it its settings with `set_visualizer()` and takes the data through sendspin-cpp 0.10's
+callbacks. The code picks its path from the ESPHome version it is built with (`SENDSPIN_VISUALIZER_HUB_ROLE` in
+`sendspin_visualizer.h`); the 2026.11 path can go once no node is built with 2026.11.
+
+**2026-12-05: 206ad8 on ESPHome 2026.11.2** (config hash 1707d1f9), flashed over Wi-Fi with its log also sent as
+syslog to 192.168.1.50, as its 2026.11.0b4 build was. The node came back to Home Assistant and Music Assistant with
+its pairing and its volume. In the first 3.5 minutes of a playlist at volume 14 the log had no error and no "Lost
+sync"; the visualizer got a median of 250 loudness and 197 spectrum frames per 10 s, with beats, and the matrix
+drew 50 frames a second. Not reported yet: how it looked and sounded at the node.
 
 **Current limit.** `power_estimation: max_current_ma: 80` on the light scales down any frame that would draw more
 than 80 mA (20 mA per colour per LED at full, 1 mA per LED idle), after gamma, as WLED's brightness limiter does;
@@ -264,14 +272,14 @@ on an HT16K33 board marked MRA213, at I2C address 0x70. [`packages/clock.yaml`](
 2026-11-16 ([LED strip and 12 V light](#led-strip-and-12-v-light)):
 
 ```bash
-uvx --from esphome==2026.11.0b4 esphome run sendspin-node-clock-strip.yaml --device sendspin-node-dfce28.local
+esphome run sendspin-node-clock-strip.yaml --device sendspin-node-dfce28.local
 ```
 
 **It needs ESPHome 2026.11.0**, the first version with the `ht16k33_char` display platform. On 2026.10.2 the
 config stops with "Your ESPHome version is too old". The platform can't be borrowed as an external component
-either: its code calls `status_comm_result` and `assign_bits`, which 2026.10.2's core doesn't have. 2026.11.0 was
-at its fourth beta on 2026-11-12; `uvx` runs that beta for this one build and leaves the installed ESPHome as it
-is. Once 2026.11.0 is released and installed, plain `esphome run` does.
+either: its code calls `status_comm_result` and `assign_bits`, which 2026.10.2's core doesn't have. To build with
+a version other than the installed one, a beta for instance, `uvx --from esphome==2026.12.0b1 esphome run ...`
+runs it for that one build and leaves the installed ESPHome as it is.
 
 The display shows the time as HH:MM, 24-hour, and `--:--` until the node has the time. The time comes from Home
 Assistant, in the time zone of the machine that built the firmware. `Clock Brightness` (a setting on the device in
@@ -332,6 +340,24 @@ and the light draws less than that.
 Flashed over Wi-Fi on 2026-11-16 (config hash 909df639). Home Assistant shows `Light`, `Status LED` and `LED Strip`
 with its seven effects. Tried on the node that night, the strip, the light and the status LED all worked as
 expected. Not reported yet: whether the light's switching is heard in the speakers while it is dimmed.
+
+**2026-12-05: ESPHome 2026.11.2, then 2026.12.0b1.** Flashed over Wi-Fi three times, each build with its log also
+sent as syslog, and played a Music Assistant playlist at volume 50 with a music effect on the strip.
+
+- **2026.11.2** (config hash 05e887ce): played, and the visualizer got its data, before and after the component's
+  change for 2026.12 ([LED matrix](#led-matrix)).
+- **2026.12.0b1** (ESP-IDF 6.1.1, sendspin-cpp 0.10.0, config hash 6a0a39df): the node came back to Home Assistant
+  and Music Assistant with its pairing and its volume, and the hub registered the visualizer role. In 21 minutes of
+  playback, with six track changes, the log had no restart, no error and no "Lost sync"; free internal RAM stayed
+  at 135 KB. Heard and seen at the node: the audio solid, the strip responsive with a good frame rate, better than
+  before.
+- **A glitch a minute after every boot**, on both versions: when safe mode records the boot as good (60 s in), the
+  speaker logs "Event without matching write record, resyncing DMA lockstep" and the stream loses sync once, by
+  about 90 ms.
+- **Fewer loudness frames on 2026.12.0b1**: on the same track the node got a median of 221 per 10 s against 264 on
+  2026.11.2, of the 300 Music Assistant sends; the spectrum's were the same (211 and 218). Not looked into.
+
+dfce28 was left on the 2026.12.0b1 build, still sending its log to 192.168.1.50.
 
 ## Open: 206ad8 stutters
 
