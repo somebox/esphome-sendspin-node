@@ -357,7 +357,35 @@ sent as syslog, and played a Music Assistant playlist at volume 50 with a music 
 - **Fewer loudness frames on 2026.12.0b1**: on the same track the node got a median of 221 per 10 s against 264 on
   2026.11.2, of the 300 Music Assistant sends; the spectrum's were the same (211 and 218). Not looked into.
 
-dfce28 was left on the 2026.12.0b1 build, still sending its log to 192.168.1.50.
+dfce28 was left on the 2026.12.0b1 build, still sending its log to 192.168.1.50, until 2026-12-07 (next).
+
+**2026-12-07: 2026.12.0b1 skips audio; both nodes are back on 2026.11.2.** dfce28, on 2026.12.0b1, stuttered a lot
+in a Music Assistant group (2.11.0b14, then 2.11.0rc3) while 206ad8, on 2026.11.2, played well in the same group.
+Counted from both nodes' syslog, in 90 s of playback:
+
+| Node   | ESPHome     | "Lost sync" in 90 s            | Loudness frames per 10 s, of 300 |
+| ------ | ----------- | ------------------------------ | -------------------------------- |
+| dfce28 | 2026.12.0b1 | 72 to 234, every one late      | 30 to 130                        |
+| 206ad8 | 2026.11.2   | 0 to 7                         | 150 to 270                       |
+| 206ad8 | 2026.12.0b1 | 42, every one late             | 77 to 114                        |
+| dfce28 | 2026.11.2   | 4, none late                   | 170 to 245                       |
+
+- **What it does.** On 2026.12.0b1 the node has no audio to play one to three times a second, and drops the late
+  start of the next chunk to get back in time: 5 to 110 ms each, about 27 ms in the middle, up to 9% of the audio.
+- **It is the firmware.** 206ad8 went to 2026.12.0b1 (config hash 2a25f34f) and did the same as dfce28; back on
+  2026.11.2 (1707d1f9) it stopped. dfce28 on 2026.11.2 (4d96319c) stopped too (3 more in the next 180 s, 206ad8
+  none), and was heard to play well and in sync with 206ad8 over a couple of tracks.
+- **Not the cause:** the group (dfce28 skipped as much playing alone), the WLED Sync light player, the stream's own
+  load, Music Assistant 2.11.0rc3.
+- **The Wi-Fi was slow all along**, on both versions. Pings from a wired Mac to both nodes and to three WLEDs on the
+  same access point (2.4 GHz, channel 6) averaged 60 to 300 ms, and all of them stalled at the same instants for 300
+  to 400 ms, with nothing playing too. 2026.11.2 plays through this. The same 2026.12.0b1 build had no "Lost sync"
+  in 21 minutes on 2026-12-05, so these stalls are the likely trigger; that has not been shown.
+- **What differs in 2026.12.0b1:** ESP-IDF 6.1.1 for 5.5.6, and sendspin-cpp 0.10.0 for 0.9.3, which changes how the
+  client recovers when it runs out of audio and how it times its clock messages. Which of these it is has not been
+  looked into, and it has not been reported.
+
+Both nodes run 2026.11.2 since, each with its log still sent as syslog to 192.168.1.50.
 
 ## Open: 206ad8 stutters
 
