@@ -147,6 +147,14 @@ the same as anything else Music Assistant plays. Expect a few seconds' delay on 
 and send AirPlay to this one receiver. Picking several "| Music Assistant" AirPlay targets on the Mac at once
 plays, but out of sync: each receiver is its own stream in Music Assistant. A Music Assistant group plays in sync.
 
+**Radio and other live sources:** on 2.4 GHz Wi-Fi, radio skips now and then while a local file does not skip at
+all. Measured on a node on 2026-12-11: both reach the node 5 to 8 seconds ahead of play time, but radio arrives at
+times in lumps of up to a second, and nearly every skip follows such a lump. The speaker's `buffer_duration`
+is 500 ms for that reason: at 100 ms the nodes skipped about once a minute on radio, and at 500 ms twice in 47
+minutes. Asking Music Assistant to send further ahead (`min_buffer_ms` 2000 in place of the library's 500) made
+no difference and is not in the config. The measurements are under 2026-12-11 in
+[LED strip and 12 V light](#led-strip-and-12-v-light).
+
 Tested 2026-11-07 with Home Assistant 2026.11.0 and Music Assistant 2.11.0b8: playback from Music Assistant and
 AirPlay from a Mac, with track changes and grouping, for about 30 minutes without a crash or a dropped connection.
 
@@ -386,6 +394,115 @@ Counted from both nodes' syslog, in 90 s of playback:
   looked into, and it has not been reported.
 
 Both nodes run 2026.11.2 since, each with its log still sent as syslog to 192.168.1.50.
+
+**2026-12-10 and 2026-12-11: radio skips and local files don't; the skips follow lumps in how radio arrives.**
+dfce28, on 2026.11.2 and playing a radio station alone, was heard to glitch now and then (Music Assistant
+2.11.0rc5). Counted from the nodes' syslog as before.
+
+- **2026-12-10, on the radio:** dfce28 logged 15 "Lost sync" per 90 s at 10:04 and 2 per 90 s at 11:29, while the
+  access point's retry rate to it went from 29% to 14%. Most were late by 6 to 28 ms, a few early by 47 to 85 ms.
+  Turning the strip off, or `LED Shows Playback` off, made no difference, and 206ad8 skipped too when it joined.
+- **2026-12-11, by source,** both nodes in one group from 00:15 to 00:35, the retry rate to dfce28 at 11 to 14%
+  throughout:
+
+  | Source                      | Counted | dfce28 | 206ad8 |
+  | --------------------------- | ------- | ------ | ------ |
+  | Local FLAC file             | 285 s   | 0      | 0      |
+  | Radio Meuh (128 kbit/s MP3) | 285 s   | 14     | 7      |
+  | Local FLAC file             | 165 s   | 0      | 0      |
+  | Apple Music track           | 166 s   | 1      | 0      |
+  | Radio Meuh                  | 165 s   | 15     | 10     |
+
+  The station's own stream, read on a wired Mac during both radio blocks, came in at a steady 128 kbit/s with no
+  gap over 0.35 s.
+- **`min_buffer_ms` raised to 2000, without effect.** By its code, Music Assistant's Sendspin provider sends tracks
+  up to 30 seconds ahead of play time and live sources (radio, line-in, plugin sources) only as far ahead as the
+  player's `min_buffer_ms` (its README, "Sending ahead", and `_LIVE_MEDIA_TYPES` in `playback.py`). sendspin-cpp
+  0.9.3 asks for 500 ms, and ESPHome's `sendspin:` has no option for it. A header included from
+  `sendspin-node.yaml` set it at boot, through an explicit template instantiation that names the hub's protected
+  `player_config_`: on 206ad8 at 04:35 (config hash 653143d4) and on dfce28 at 12:29 (e6197cc9), both still
+  2026.11.2 with syslog. Radio to both in one group, "Lost sync" per node:
+
+  | Start | Counted | dfce28         | 206ad8         |
+  | ----- | ------- | -------------- | -------------- |
+  | 00:20 | 285 s   | 14, at 500 ms  | 7, at 500 ms   |
+  | 00:32 | 165 s   | 15, at 500 ms  | 10, at 500 ms  |
+  | 04:38 | 285 s   | 7, at 500 ms   | 0, at 2000 ms  |
+  | 04:43 | 225 s   | 5, at 500 ms   | 1, at 2000 ms  |
+  | 04:47 | 285 s   | 5, at 500 ms   | 1, at 2000 ms  |
+  | 12:31 | 286 s   | 1, at 2000 ms  | 3, at 2000 ms  |
+  | 12:42 | 286 s   | 4, at 2000 ms  | 8, at 2000 ms  |
+  | 12:48 | 285 s   | 8, at 2000 ms  | 5, at 2000 ms  |
+
+  At 04:40 206ad8 skipped far less than dfce28, which looked like the buffer working. At midday, with both at
+  2000 ms, both skipped 1.4 to 1.7 times per 90 s, about what dfce28 did at 500 ms at 04:40 (1.9). In the 12:42
+  block all four of dfce28's skips came within 0.3 s of one on 206ad8. The measurement below shows radio is not
+  short of lead, so there was nothing for the setting to fix. The header and its `on_boot` call were taken out
+  again after the evening's tests and were never committed.
+- **Lead measured on 206ad8, 19:49 to 20:07.** A build against a patched copy of sendspin-cpp 0.9.3 (flashed
+  19:47, config hash 53e48b47) logs once a second, for the audio chunks its sync task took: how far ahead of play
+  time they arrived, the longest gap between arrivals, how much audio was buffered after the sync task, and the
+  clock offset in use. With each "Lost sync" it logs the same for that chunk. Both nodes in one group:
+
+  | Source          | Start | Counted | dfce28 skips | 206ad8 skips | Lead at arrival | Longest gap between arrivals | Seconds with a gap over 0.5 s |
+  | --------------- | ----- | ------- | ------------ | ------------ | --------------- | ---------------------------- | ----------------------------- |
+  | Radio Meuh      | 19:49 | 285 s   | 4            | 8            | 4.9 to 8.9 s    | 1.3 s                        | 39                            |
+  | Local FLAC file | 19:55 | 225 s   | 0            | 0            | 5.3 to 7.7 s    | 0.29 s                       | 0                             |
+  | Radio Meuh      | 19:59 | 405 s   | 3            | 2            | 6.3 to 8.5 s    | 1.2 s                        | 31                            |
+
+  - Radio is not short of audio: it reaches the node as far ahead as a file does. On radio the first chunks
+    arrived 2.0 s ahead, which matches the 2000 ms setting, and the lead passed 7 s within ten seconds.
+  - The clock offset moved by at most 4 ms over a block and 0.6 ms within one second.
+  - A file arrives evenly; radio arrives at times in lumps, with 0.5 to 1.3 s between arrivals. 16 of the 17
+    skips, on either node, came within 2 s after a gap over 0.5 s seen on 206ad8, and such moments are 13% of the
+    radio time. The other skip followed a gap of 0.49 s. Most lumps pass without a skip: 70 seconds had one, and
+    206ad8 skipped 10 times.
+  - At each of 206ad8's 10 skips the chunk had been in the node's buffer for 5 to 8 s, and the audio buffered
+    after the sync task was down to 66 to 97 ms. It is usually 130 to 150 ms, about what the speaker's 100 ms
+    `buffer_duration` and the I2S driver's 50 ms hold.
+  - Where the lumps come from was not measured. The station's stream, read on a wired Mac during the 19:59 block,
+    had no gap over 0.35 s. Pings to dfce28 stayed under 0.22 s. Music Assistant logged one slow send, 639 ms at
+    the 19:49 start.
+- **Speaker buffer raised to 500 ms on 206ad8, 20:33 to 20:55.** `buffer_duration` in `sendspin-node.yaml` was
+  100 ms; ESPHome's default is 500 ms. 206ad8 was flashed at 20:31 with 500 ms (config hash 8bbb944b, still the
+  lead-logging build) and dfce28 stayed at 100 ms. Radio Meuh to both in one group, one stream:
+
+  | Start | Counted | dfce28 skips, at 100 ms | 206ad8 skips, at 500 ms | Seconds with a gap over 0.3 s |
+  | ----- | ------- | ----------------------- | ----------------------- | ----------------------------- |
+  | 20:33 | 406 s   | 11                      | 0                       | 110                           |
+  | 20:40 | 405 s   | 6                       | 1                       | 157                           |
+  | 20:48 | 405 s   | 9                       | 0                       | 124                           |
+
+  - 206ad8 skipped once in 20 minutes (0.07 per 90 s). At 100 ms, in the 19:49 and 19:59 blocks, it skipped 10
+    times in 11.5 minutes (1.3 per 90 s). dfce28 beside it skipped 26 times (1.9 per 90 s).
+  - The audio buffered after the sync task was 540 ms, and 495 ms at its lowest in the once-a-second log.
+  - The one skip, early by 86 ms, came with 461 ms buffered and no arrival gap over 0.2 s before it. Its cause is
+    not known.
+  - The larger buffer takes 77 kB of PSRAM (1.91 MB left free); free internal RAM is unchanged.
+  - Over the five radio blocks of the evening, 41 of the 42 skips on a node with the 100 ms buffer came within 2 s
+    after an arrival gap over 0.3 s; such moments are 49% of the time, and the file had no gap that long.
+- **500 ms made the setting in `sendspin-node.yaml`, and dfce28 flashed with it at 20:59** (config hash da59a02d,
+  2026.11.2 with syslog and the stock sendspin-cpp). Its strip, switch, clock brightness and volume came back as
+  they were. Radio Meuh to both in one group, one stream, both at 500 ms:
+
+  | Start | Counted | dfce28 skips | 206ad8 skips | Seconds with a gap over 0.3 s |
+  | ----- | ------- | ------------ | ------------ | ----------------------------- |
+  | 21:01 | 405 s   | 0            | 0            | 128                           |
+  | 21:08 | 405 s   | 0            | 1            | 136                           |
+
+  - The evening's totals on radio: at 100 ms, 43 skips in 43 minutes of node time; at 500 ms, 2 in 47 minutes.
+    dfce28 went from 26 skips in 20 minutes to none in 13.5.
+  - Both skips at 500 ms were on 206ad8 and of one kind: early by 86 ms, with 426 and 461 ms buffered. A chunk is
+    dropped as too late and its 90 ms filled with silence. The larger buffer does not prevent these, and their
+    cause is not known. 206ad8 runs the lead-logging build, dfce28 the stock library.
+  - Not checked: other times of day (the 04:40 result above did not repeat at midday), and by ear.
+- **Still open:** whether the 500 ms buffer holds up at other times of day; the early skips that remain; what in
+  the node gives way when a lump of audio lands; and whether Music Assistant or the network makes the lumps. Also
+  whether the 2026-12-07 counts were on radio, which that table doesn't say.
+
+Both nodes run 2026.11.2 with the 500 ms speaker buffer since, each still with its syslog. Their firmware still
+sets `min_buffer_ms` 2000, which the config no longer does, until their next flash. 206ad8 is on the
+lead-logging build, which is not in this repo.
 
 ## Open: 206ad8 stutters
 

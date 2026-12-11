@@ -122,7 +122,10 @@ speaker:
     sample_rate: 48000
     bits_per_sample: 16bit
     channel: stereo
-    buffer_duration: 100ms
+    # Radio reaches the node in lumps at times, and the audio buffered here
+    # then dips by 45 to 80 ms. At 100 ms that gave a skip about once a minute;
+    # at 500 ms, two in 47 minutes (README.md, 2026-12-11). Costs 77 kB of PSRAM.
+    buffer_duration: 500ms
     # Keep the I2S clock running between tracks: no pop at the start of each
     # track, and Sendspin's timing stays locked.
     timeout: never
