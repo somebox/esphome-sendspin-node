@@ -150,10 +150,10 @@ plays, but out of sync: each receiver is its own stream in Music Assistant. A Mu
 **Radio and other live sources:** on 2.4 GHz Wi-Fi, radio skips now and then while a local file does not skip at
 all. Measured on a node on 2026-12-11: both reach the node 5 to 8 seconds ahead of play time, but radio arrives at
 times in lumps of up to a second, and nearly every skip follows such a lump. The speaker's `buffer_duration`
-is 500 ms for that reason: at 100 ms the nodes skipped about once a minute on radio, and at 500 ms twice in 47
-minutes. Asking Music Assistant to send further ahead (`min_buffer_ms` 2000 in place of the library's 500) made
-no difference and is not in the config. The measurements are under 2026-12-11 in
-[LED strip and 12 V light](#led-strip-and-12-v-light).
+is 500 ms for that reason: at 100 ms the nodes skipped about once a minute on radio; at 500 ms, twice in 47
+minutes that evening and once in 40 minutes on 2026-12-13. Asking Music Assistant to send further ahead
+(`min_buffer_ms` 2000 in place of the library's 500) made no difference and is not in the config. The
+measurements are under 2026-12-11 and 2026-12-13 in [LED strip and 12 V light](#led-strip-and-12-v-light).
 
 Tested 2026-11-07 with Home Assistant 2026.11.0 and Music Assistant 2.11.0b8: playback from Music Assistant and
 AirPlay from a Mac, with track changes and grouping, for about 30 minutes without a crash or a dropped connection.
@@ -496,13 +496,40 @@ dfce28, on 2026.11.2 and playing a radio station alone, was heard to glitch now 
     dropped as too late and its 90 ms filled with silence. The larger buffer does not prevent these, and their
     cause is not known. 206ad8 runs the lead-logging build, dfce28 the stock library.
   - Not checked: other times of day (the 04:40 result above did not repeat at midday), and by ear.
-- **Still open:** whether the 500 ms buffer holds up at other times of day; the early skips that remain; what in
-  the node gives way when a lump of audio lands; and whether Music Assistant or the network makes the lumps. Also
-  whether the 2026-12-07 counts were on radio, which that table doesn't say.
+- **Still open:** the early skips that remain; what in the node gives way when a lump of audio lands; and whether
+  Music Assistant or the network makes the lumps. Also whether the 2026-12-07 counts were on radio, which that
+  table doesn't say. Another time of day was checked on 2026-12-13 (next).
 
 Both nodes run 2026.11.2 with the 500 ms speaker buffer since, each still with its syslog. Their firmware still
 sets `min_buffer_ms` 2000, which the config no longer does, until their next flash. 206ad8 is on the
 lead-logging build, which is not in this repo.
+
+**2026-12-13: the 500 ms buffer holds on a Sunday afternoon, on radio, files, Spotify and Apple Music.** Both
+nodes as left on 2026-12-11, Music Assistant 2.11.0rc5. Played to its sync group "Basement Zone": the two nodes
+and the WLED Sync light player. The group's WiiM Bar did not play; Music Assistant dropped it at playback ("it
+can not be grouped with Sendspin Node Workshop"). Six blocks of 400 s from 14:19 to 15:00, each replacing the one
+before, with stations and tracks picked at random, at volume 8 and 5. "Lost sync" counted from the nodes' syslog
+over the whole of each block; arrival gaps and lead from 206ad8's lead log:
+
+| Source                          | Start | dfce28 skips | 206ad8 skips | Seconds with a gap over 0.3 s | Longest gap | Lead at arrival |
+| ------------------------------- | ----- | ------------ | ------------ | ----------------------------- | ----------- | --------------- |
+| King Dub Radio (192 kbit/s MP3) | 14:19 | 0            | 0            | 80 of 361                     | 2.19 s      | 3.6 to 9.9 s    |
+| Local files, 2 tracks (MP3)     | 14:26 | 0            | 0            | 0 of 347                      | 0.24 s      | 5.1 to 9.6 s    |
+| Spotify, 3 tracks               | 14:33 | 0            | 0            | 0 of 313                      | 0.25 s      | 5.0 to 11.9 s   |
+| Apple Music, 2 tracks           | 14:40 | 0            | 0            | 2 of 327                      | 0.33 s      | 1.4 to 12.3 s   |
+| KNTU Jazz (92 kbit/s AAC)       | 14:47 | 0            | 1            | 186 of 360                    | 1.00 s      | 4.2 to 6.2 s    |
+| Radio Meuh (128 kbit/s MP3)     | 14:53 | 0            | 0            | 160 of 361                    | 1.26 s      | 4.4 to 8.3 s    |
+
+- dfce28 logged no "Lost sync" in its 40 minutes of log, and 206ad8 one: late by 10 ms at 14:52:00, with 472 ms
+  buffered after the sync task. Its cause is not known. That covers the four track changes inside the blocks and
+  the five changes of source between them. On radio alone it is one skip in 40 minutes of node time (three
+  blocks, two nodes).
+- Radio still arrived in lumps: 426 of the 1082 radio seconds in the lead log had an arrival gap over 0.3 s. The
+  audio buffered after the sync task stayed near 541 ms; 477 ms was the lowest in the once-a-second log.
+- Every source reached the nodes as FLAC, 48 kHz, 16 bit.
+- The access point's retry rate to the nodes was 10 to 14% throughout. In the Apple Music block 6 of 563 pings to
+  dfce28 were lost and 52 took over 100 ms, without a skip.
+- Not checked: by ear, and whether the two nodes sound in time with each other.
 
 ## Open: 206ad8 stutters
 
